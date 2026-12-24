@@ -28,6 +28,12 @@ jobs:
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked -p rt-app
+      - name: 따로 설치해야 하는 DLL이 없는지 확인
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          test -s target/release/RustTable.exe
+          if grep -aioE "(vcruntime|msvcp)[0-9_]*\.dll" target/release/RustTable.exe; then exit 1; fi
       - name: 묶기
         shell: bash
         run: |
