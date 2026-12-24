@@ -1,0 +1,20 @@
+[package]
+name = "rt-net"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rt-core = { path = "../rt-core" }
+serde.workspace = true
+serde_bytes = "0.11"
+serde_json = "1"
+bincode.workspace = true
+blake3.workspace = true
+rand.workspace = true
+tokio.workspace = true
+iroh = "1.7"
+rusqlite = { version = "0.44", features = ["bundled"] }
+mlua = { version = "0.12", features = ["lua54", "vendored"] }
+# iroh가 이미 쓰는 것과 같은 HTTP와 TLS.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

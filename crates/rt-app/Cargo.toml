@@ -1,0 +1,28 @@
+[package]
+name = "rt-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "RustTable"
+path = "src/main.rs"
+
+[features]
+# 화면 캡처와 입력 재생으로 UI를 자동 검증할 때만 켠다.
+harness = []
+
+[dependencies]
+rt-core = { path = "../rt-core" }
+rt-net = { path = "../rt-net" }
+eframe = { version = "0.29.1", default-features = false, features = ["glow", "persistence"] }
+egui = "0.29.1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+rfd = "0.15"
+serde.workspace = true
+serde_json = "1"
+blake3.workspace = true
+rand.workspace = true
+webp = { version = "0.3", default-features = false }
+rodio = "0.23"
+dirs = "6"
+rapier3d = "0.36"

@@ -1,0 +1,5 @@
+/target
+/RustTable.exe
+/docs/
+*.rtable
+*.rtable-journal

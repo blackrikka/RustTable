@@ -1,0 +1,61 @@
+# v로 시작하는 태그를 올리면 세 운영체제용 실행 파일을 만들어 릴리스 초안에 붙인다.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: windows-x64 }
+          - { os: macos-latest, name: macos-arm64 }
+          - { os: ubuntu-22.04, name: linux-x64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - name: 태그와 앱 버전이 같은지 확인
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked -p rt-app
+      - name: 묶기
+        shell: bash
+        run: |
+          mkdir dist
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp target/release/RustTable.exe README.md dist/
+            (cd dist && 7z a ../RustTable-${{ matrix.name }}.zip .)
+          else
+            cp target/release/RustTable README.md dist/
+            tar czf RustTable-${{ matrix.name }}.tar.gz -C dist .
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RustTable-${{ matrix.name }}
+          path: RustTable-${{ matrix.name }}.*
+  # 세 빌드가 모두 성공해야 초안을 하나 만든다. 게시는 사람이 한다.
+  draft:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" files/* --draft --verify-tag --title "RustTable $GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
