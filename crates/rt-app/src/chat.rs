@@ -1,7 +1,7 @@
 //! 채팅과 주사위.
 use crate::{table::Table, theme::*};
 use eframe::egui::{text::LayoutJob, *};
-use rt_core::{dice::{Outcome, Roll}, table::Player};
+use rt_core::{dice::{Grade, Outcome, Roll}, table::{ItemId, Player}};
 use rt_net::proto::*;
 
 #[derive(Default)]
@@ -12,6 +12,10 @@ pub struct Chat {
     extra: u32,
     bonus: i32,
     pub focus: bool,
+    /// 이 시트의 캐릭터로 말한다. 없으면 참가자 이름으로 말한다.
+    pub speaker: Option<ItemId>,
+    /// 접어 둔 동안 온 메시지 수.
+    pub unread: usize,
 }
 
 impl Table {
@@ -43,7 +47,8 @@ impl Table {
                         } else if ui.add_sized([w, 40.0], Button::new(RichText::new(format!("d{d}")).font(bold(17.0)))).clicked() {
                             let mut expr = format!("{}d{d}", self.chat.extra + 1);
                             if self.chat.bonus != 0 { expr += &format!("{:+}", self.chat.bonus); }
-                            self.send(ClientMsg::Roll { label: String::new(), expr, secret: self.chat.secret });
+                            let secret = self.chat.secret;
+                            self.speak(ClientMsg::Roll { label: String::new(), expr, secret });
                         }
                     }
                 });
@@ -52,8 +57,18 @@ impl Table {
                 ui.checkbox(&mut self.chat.secret, if me.gm { "비밀 굴림 (나만 보기)" } else { "비밀 굴림 (GM만 보기)" });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.checkbox(&mut self.prefs.dice_3d, "3D"));
             });
+            if self.chat.speaker.is_some_and(|id| !self.sheets.iter().any(|s| s.id == id)) { self.chat.speaker = None; }
+            ui.horizontal(|ui| {
+                ui.label(muted("말하는 사람"));
+                let own = format!("{} (나)", me.name);
+                let now = self.sheets.iter().find(|s| Some(s.id) == self.chat.speaker).map_or(own.clone(), |s| s.name.clone());
+                ComboBox::from_id_salt("speaker").width(ui.available_width()).selected_text(RichText::new(now).font(bold(14.0)).color(if self.chat.speaker.is_some() { AMBER } else { TEXT })).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.chat.speaker, None, own);
+                    for s in &self.sheets { ui.selectable_value(&mut self.chat.speaker, Some(s.id), &s.name); }
+                });
+            });
             let r = ui.add(TextEdit::singleline(&mut self.chat.input).hint_text("메시지 또는 /r 2d6+3").desired_width(f32::INFINITY).margin(Margin::symmetric(8.0, 8.0)))
-                .on_hover_text("/r 2d20kh1  유리\n/r 1d10!  폭발\n/r 5d10>=8  성공 개수\n/gr 1d20  비밀 굴림\n/w 이름 할 말  귓속말");
+                .on_hover_text("/r 2d20kh1  유리\n/r 1d10!  폭발\n/r 5d10>=8  성공 개수\ncc<=65  CoC 판정, cc(1)<=65 보너스, cc(-1)<=65 페널티\n/gr 1d20  비밀 굴림\n/w 이름 할 말  귓속말");
             if std::mem::take(&mut self.chat.focus) { r.request_focus(); }
             if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 r.request_focus();
@@ -71,19 +86,28 @@ impl Table {
         });
     }
 
+    /// 고른 캐릭터가 있으면 그 캐릭터의 말과 굴림으로 바꿔 보낸다.
+    fn speak(&self, m: ClientMsg) {
+        self.send(match (m, self.chat.speaker) {
+            (ClientMsg::Say(t), Some(id)) => ClientMsg::SayAs(id, t),
+            (ClientMsg::Roll { label, expr, secret }, Some(sheet)) => ClientMsg::RollAs { sheet, label, expr, secret },
+            (m, _) => m,
+        });
+    }
+
     fn last_roll(&self) -> Option<(String, String)> {
         let me = self.my_name()?;
         self.log.iter().rev().find_map(|e| match &e.body { ChatBody::Roll { label, roll, .. } if e.from == me => Some((label.clone(), roll.expr.clone())), _ => None })
     }
     pub fn reroll(&mut self) {
-        if let Some((label, expr)) = self.last_roll() { self.send(ClientMsg::Roll { label, expr, secret: self.chat.secret }); }
+        if let Some((label, expr)) = self.last_roll() { self.speak(ClientMsg::Roll { label, expr, secret: self.chat.secret }); }
     }
 
     fn submit(&mut self) {
         let text = self.chat.input.trim().to_string();
         if text.is_empty() { return; }
         match parse_input(&text, &self.players, self.chat.secret) {
-            Ok(m) => { self.send(m); self.chat.input.clear(); }
+            Ok(m) => { self.speak(m); self.chat.input.clear(); }
             // 고쳐서 다시 보낼 수 있게 입력은 그대로 둔다.
             Err(e) => self.toast(e),
         }
@@ -97,7 +121,9 @@ fn entry(ui: &mut Ui, e: &ChatEntry, me: &Player, rolling: bool) {
     }
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(&e.from).font(bold(14.0)).color(if e.gm { RED_TEXT } else { GREEN_TEXT }));
+        let ink = if e.gm { RED_TEXT } else { GREEN_TEXT };
+        ui.label(RichText::new(if e.speaker.is_empty() { &e.from } else { &e.speaker }).font(bold(14.0)).color(ink));
+        if !e.speaker.is_empty() && e.speaker != e.from { ui.label(muted(&e.from)); }
         match &e.body {
             ChatBody::Whisper { to, .. } => { ui.label(RichText::new(format!("{to}에게 귓속말")).size(12.5).color(VIOLET_TEXT)); }
             ChatBody::Roll { label, secret, .. } => {
@@ -125,6 +151,7 @@ fn roll_card(ui: &mut Ui, r: &Roll, rolling: bool) {
                 Outcome::Successes => ("개 성공", if r.total > 0 { GREEN_TEXT } else { RED_TEXT }),
                 Outcome::Check(true) => ("성공", GREEN_TEXT),
                 Outcome::Check(false) => ("실패", RED_TEXT),
+                Outcome::Level(g) => (g.name(), match g { Grade::Critical => AMBER, Grade::Fumble => RED, Grade::Fail => RED_TEXT, _ => GREEN_TEXT }),
             };
             let total = if rolling { "?".to_string() } else { r.total.to_string() };
             ui.label(RichText::new(total).font(bold(26.0)).color(color));
@@ -148,6 +175,11 @@ fn roll_card(ui: &mut Ui, r: &Roll, rolling: bool) {
 
 /// 채팅 입력을 메시지로 바꾼다. 모르는 명령은 스크립트일 수 있으므로 호스트에 넘긴다.
 fn parse_input(text: &str, players: &[Player], secret: bool) -> Result<ClientMsg, String> {
+    // 코코포리아처럼 CC<=65 관찰력 이라고 바로 써도 굴린다.
+    if let Some((head, rest)) = text.split_once("<=").filter(|(h, _)| h.get(..2).is_some_and(|h| h.eq_ignore_ascii_case("cc")) && h[2..].chars().all(|c| "()-+ 0123456789".contains(c))) {
+        let (n, label) = rest.trim_start().split_once(char::is_whitespace).unwrap_or((rest.trim_start(), ""));
+        return Ok(ClientMsg::Roll { label: label.trim().chars().take(40).collect(), expr: format!("{}<={n}", head.trim()), secret });
+    }
     let Some(cmd) = text.strip_prefix('/') else { return Ok(ClientMsg::Say(text.into())) };
     let (word, rest) = cmd.split_once(char::is_whitespace).unwrap_or((cmd, ""));
     let rest = rest.trim();
@@ -187,6 +219,8 @@ mod tests {
         assert_eq!(p("/w 리아 2세 조심해", false).unwrap(), r#"Whisper { to: "리아 2세", text: "조심해" }"#);
         assert_eq!(p("/w 리아 조심해", false).unwrap(), r#"Whisper { to: "리아", text: "조심해" }"#);
         assert_eq!(p("/공격 고블린 2", false).unwrap(), r#"Command { name: "공격", args: "고블린 2" }"#);
+        assert_eq!(p("CC(1)<=65 관찰력", false).unwrap(), r#"Roll { label: "관찰력", expr: "CC(1)<=65", secret: false }"#);
+        assert_eq!(p("cc 참조: a<=b", false).unwrap(), r#"Say("cc 참조: a<=b")"#);
         for bad in ["/w 리아", "/w 없음 안녕", "/"] { assert!(p(bad, false).is_err(), "{bad}"); }
     }
 }

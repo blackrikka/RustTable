@@ -19,6 +19,36 @@ pub struct Field {
     /// 누르면 굴릴 식. `{칸 이름}`은 그 칸의 값으로 바뀐다.
     #[serde(default)]
     pub roll: String,
+    /// 성장 판정을 할 기능으로 표시했는가 (CoC).
+    #[serde(default)]
+    pub mark: bool,
+}
+
+impl Field {
+    pub fn new(label: &str, value: Value, roll: &str) -> Field { Field { label: label.into(), value, roll: roll.into(), mark: false } }
+}
+
+/// 시트를 보여 주는 방식.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum System {
+    #[default]
+    Free,
+    /// 크툴루의 부름 7판.
+    Coc7,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Weapon {
+    pub name: String,
+    /// 명중에 쓰는 기능의 칸 이름.
+    pub skill: String,
+    /// 피해식. `DB`는 피해 보너스로 바뀐다.
+    pub damage: String,
+    pub range: String,
+    pub uses: String,
+    pub ammo: String,
+    pub malfunction: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -32,6 +62,10 @@ pub struct Sheet {
     #[serde(default = "gm_only")]
     pub control: Control,
     pub sections: Vec<Section>,
+    #[serde(default)]
+    pub system: System,
+    #[serde(default)]
+    pub weapons: Vec<Weapon>,
 }
 
 fn gm_only() -> Control { Control::GmOnly }
@@ -65,6 +99,7 @@ impl Sheet {
         let fields = self.sections.iter().map(|s| s.fields.len()).sum::<usize>();
         if self.name.trim().is_empty() || long(&self.name, 40) { return Err("시트 이름은 1~40자여야 합니다".into()); }
         if self.sections.len() > 40 || fields > 400 { return Err("시트가 너무 큽니다 (묶음 40개, 칸 400개까지)".into()); }
+        if self.weapons.len() > 30 || self.weapons.iter().any(|w| [&w.name, &w.skill, &w.damage, &w.range, &w.uses, &w.ammo, &w.malfunction].iter().any(|t| long(t, 60))) { return Err("무기는 30개까지, 칸마다 60자까지 쓸 수 있습니다".into()); }
         for s in &self.sections {
             if long(&s.title, 40) || s.fields.iter().any(|f| long(&f.label, 40) || long(&f.roll, 200) || !f.value.ok()) {
                 return Err("시트에 너무 긴 글이나 큰 수가 있습니다".into());
@@ -81,26 +116,20 @@ impl Sheet {
 
     /// 처음 고를 수 있는 양식.
     pub fn templates() -> Vec<Sheet> {
-        let num = |l: &str, n, roll: &str| Field { label: l.into(), value: Value::Number(n), roll: roll.into() };
-        let pool = |l: &str, n| Field { label: l.into(), value: Value::Pool(n, n), roll: String::new() };
-        let text = |l: &str| Field { label: l.into(), value: Value::Text(String::new()), roll: String::new() };
+        let num = |l: &str, n, roll: &str| Field::new(l, Value::Number(n), roll);
+        let pool = |l: &str, n| Field::new(l, Value::Pool(n, n), "");
+        let text = |l: &str| Field::new(l, Value::Text(String::new()), "");
         let sec = |t: &str, fields| Section { title: t.into(), fields };
-        let sheet = |name: &str, sections| Sheet { id: 0, name: name.into(), control: Control::GmOnly, sections };
+        let sheet = |name: &str, sections| Sheet { id: 0, name: name.into(), control: Control::GmOnly, sections, system: System::Free, weapons: vec![] };
         let ability = |l: &str| num(l, 10, &format!("1d20+({{{l}}}-10)/2"));
-        let percent = |l: &str, n| num(l, n, &format!("1d100<={{{l}}}"));
         vec![
             sheet("d20 판타지", vec![
                 sec("전투", vec![pool("체력", 10), num("방어도", 10, ""), num("숙련", 2, ""), num("이니셔티브", 0, "1d20+{이니셔티브}")]),
                 sec("능력치", ["근력", "민첩", "건강", "지능", "지혜", "매력"].map(ability).to_vec()),
-                sec("공격", vec![Field { label: "근접 공격".into(), value: Value::Text("명중 굴림".into()), roll: "1d20+({근력}-10)/2+{숙련}".into() }, Field { label: "근접 피해".into(), value: Value::Text("장검 1d8".into()), roll: "1d8+({근력}-10)/2".into() }]),
+                sec("공격", vec![Field::new("근접 공격", Value::Text("명중 굴림".into()), "1d20+({근력}-10)/2+{숙련}"), Field::new("근접 피해", Value::Text("장검 1d8".into()), "1d8+({근력}-10)/2")]),
                 sec("기록", vec![text("종족과 직업"), text("소지품"), text("메모")]),
             ]),
-            sheet("d100 조사", vec![
-                sec("상태", vec![pool("체력", 10), pool("이성", 50), pool("마력", 10), percent("행운", 50)]),
-                sec("특성", [("근력", 50), ("건강", 50), ("민첩", 50), ("지능", 50), ("정신", 50), ("외모", 50), ("교육", 50)].map(|(l, n)| percent(l, n)).to_vec()),
-                sec("기능", [("관찰력", 25), ("듣기", 20), ("자료조사", 20), ("심리학", 10), ("은밀행동", 20), ("격투", 25)].map(|(l, n)| percent(l, n)).to_vec()),
-                sec("기록", vec![text("직업"), text("소지품"), text("메모")]),
-            ]),
+            crate::coc::template(),
             sheet("빈 시트", vec![sec("기본", vec![num("수치", 0, "")])]),
         ]
     }

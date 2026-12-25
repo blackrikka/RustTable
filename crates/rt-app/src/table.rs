@@ -13,8 +13,8 @@ const TOKEN_COLORS: [[u8; 3]; 6] = [[201, 74, 48], [62, 124, 177], [221, 170, 60
 /// 이 PC에만 남는 취향.
 #[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
-pub struct Prefs { pub music: f32, pub effect: f32, pub dice_3d: bool, pub weather: bool }
-impl Default for Prefs { fn default() -> Self { Prefs { music: 0.6, effect: 0.8, dice_3d: true, weather: true } } }
+pub struct Prefs { pub music: f32, pub effect: f32, pub dice_3d: bool, pub weather: bool, /** 채팅 창을 펼쳐 두는가 */ pub chat: bool }
+impl Default for Prefs { fn default() -> Self { Prefs { music: 0.6, effect: 0.8, dice_3d: true, weather: true, chat: true } } }
 
 pub struct Hosting { pub host: Host, pub local_only: bool, pub file: Option<PathBuf> }
 
@@ -82,10 +82,26 @@ impl Table {
         self.top_bar(ctx, &me, &mut next);
         self.shortcuts(ctx, &me);
         self.command_bar(ctx, &me);
-        SidePanel::left("comm").resizable(true).default_width(300.0).width_range(280.0..=480.0).frame(panel()).show(ctx, |ui| { self.party(ui, &me); self.show_chat(ui, &me); });
-        SidePanel::right("menu").resizable(false).exact_width(104.0).frame(Frame::none().fill(INK).inner_margin(8.0)).show(ctx, |ui| self.show_menu(ui, &me));
-        if self.drawer_open(&me) {
-            SidePanel::right("drawer").resizable(true).default_width(316.0).width_range(290.0..=440.0).frame(panel()).show(ctx, |ui| self.show_side(ui, &me));
+        SidePanel::left("menu").resizable(false).exact_width(104.0).frame(Frame::none().fill(INK).inner_margin(8.0)).show(ctx, |ui| self.show_menu(ui, &me));
+        if ctx.input(|i| i.key_pressed(Key::F7)) { self.prefs.chat = !self.prefs.chat; }
+        if self.prefs.chat {
+            self.chat.unread = 0;
+            SidePanel::right("chat").resizable(true).default_width(310.0).width_range(290.0..=480.0).frame(panel()).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    title(ui, "채팅");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| if ui.button("접기 F7").on_hover_text("채팅을 접어 맵을 넓게 봅니다").clicked() { self.prefs.chat = false; });
+                });
+                self.party(ui, &me);
+                self.show_chat(ui, &me);
+            });
+        } else {
+            SidePanel::right("chat_closed").resizable(false).exact_width(72.0).frame(Frame::none().fill(INK).inner_margin(6.0)).show(ctx, |ui| {
+                let n = self.chat.unread;
+                if menu_tile(ui, vec2(60.0, 72.0), "채팅", &if n > 0 { format!("새 글 {n}") } else { "F7".into() }, n > 0).clicked() { self.prefs.chat = true; }
+            });
+        }
+        if self.drawer_open() {
+            SidePanel::left("drawer").resizable(true).default_width(316.0).width_range(290.0..=440.0).frame(panel()).show(ctx, |ui| self.show_side(ui, &me));
         }
         CentralPanel::default().frame(Frame::none().fill(FIELD)).show(ctx, |ui| self.show_board(ui, &me));
         self.show_docs(ctx, &me);
@@ -128,7 +144,7 @@ impl Table {
         let acts = ctx.input(|i| self.board.keys(i, &self.scene, me));
         self.act(acts);
         let (enter, r, n) = ctx.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::R), i.key_pressed(Key::N)));
-        if enter { self.chat.focus = true; }
+        if enter { (self.chat.focus, self.prefs.chat) = (true, true); }
         if r { self.reroll(); }
         if n && me.gm { self.next_turn(); }
     }
@@ -243,6 +259,7 @@ impl Table {
                         if self.throws.len() > 3 { self.throws.remove(0); }
                     }
                 }
+                if !self.prefs.chat { self.chat.unread += 1; }
                 self.log.push(e);
                 if self.log.len() > LOG_KEEP { self.log.remove(0); }
             }
@@ -307,8 +324,9 @@ impl Table {
                 self.sounds.insert(asset, Some(bytes));
                 self.send(ClientMsg::AddTrack(Track { asset, name: p.name.chars().take(80).collect(), effect, secs }));
             }
-            (_, Data::Sheet(s)) => { self.docs.expect_new = true; self.send(ClientMsg::PutSheet(Sheet { id: 0, ..*s })); }
+            (Purpose::Sheet, Data::Text(text)) => self.docs.importing.get_or_insert_with(Default::default).text = text,
             (_, Data::Text(t)) => self.side.load_script(name, t),
+            (_, Data::Image { bytes, .. }) if bytes.len() > MAX_PLAYER_ASSET && !self.me.as_ref().is_some_and(|m| m.gm) => self.toast(format!("그림이 너무 큽니다 ({}MB까지)", MAX_PLAYER_ASSET >> 20)),
             (purpose, Data::Image { bytes, size }) => {
                 let asset = self.client.upload(bytes);
                 match purpose {
@@ -330,7 +348,7 @@ impl Table {
     pub fn add_token(&mut self, name: String, pos: [f32; 2], image: Option<AssetHash>) {
         let color = TOKEN_COLORS[self.scene.tokens.len() % TOKEN_COLORS.len()];
         let name = clean_name(&name).unwrap_or_else(|_| "토큰".into());
-        self.send(ClientMsg::PutToken(Token { name, pos, color, image, ..Default::default() }));
+        self.send(ClientMsg::PutToken(Token { name, pos, color, image, layer: self.board.layer, ..Default::default() }));
     }
 
     /// 새 토큰 자리. 이미 토큰이 있으면 옆 칸으로 비킨다.
@@ -344,13 +362,14 @@ impl Table {
     fn collect_files(&mut self, ctx: &egui::Context, me: &Player) {
         let files: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if files.is_empty() { return; }
-        if !me.gm { return self.toast("파일은 GM만 올릴 수 있습니다".into()); }
         for f in files {
             match kind(&f) {
+                Kind::Sheet => self.assets.load(ctx, f, Purpose::Sheet),
+                _ if !me.gm => self.toast("맵과 토큰 파일은 GM만 올릴 수 있습니다".into()),
                 Kind::Image => self.dropped.push(f),
                 Kind::Audio => self.assets.load(ctx, f, Purpose::Audio { effect: false }),
                 Kind::Vtt => self.assets.load(ctx, f, Purpose::Vtt),
-                Kind::Other => self.toast("이미지, 음원, dd2vtt 맵만 놓을 수 있습니다".into()),
+                Kind::Other => self.toast("이미지, 음원, dd2vtt 맵, 캐릭터 JSON만 놓을 수 있습니다".into()),
             }
         }
     }

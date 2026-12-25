@@ -1,7 +1,7 @@
 //! 파일과 에셋. 읽기, 압축, 디코딩, 디스크 캐시는 모두 별도 스레드에서 해서 화면을 멈추지 않는다.
 use eframe::egui::{self, *};
 use image::{imageops::FilterType, DynamicImage, ImageReader};
-use rt_core::{sheet::Sheet, table::{AssetHash, Scene, TokenId}, vtt};
+use rt_core::{table::{AssetHash, Scene, TokenId}, vtt};
 use rt_net::proto::{MAX_ASSET, MAX_IMAGE_SIDE};
 use std::{collections::HashMap, io::Cursor, path::{Path, PathBuf}, sync::{mpsc, Arc}};
 
@@ -31,12 +31,12 @@ pub enum Purpose {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Kind { Image, Audio, Vtt, Other }
+pub enum Kind { Image, Audio, Vtt, Sheet, Other }
 
 pub fn kind(p: &Path) -> Kind {
     let e = p.extension().unwrap_or_default().to_string_lossy().to_lowercase();
     let has = |l: &[&str]| l.contains(&e.as_str());
-    if has(&IMAGES) { Kind::Image } else if has(&AUDIO) { Kind::Audio } else if has(&VTT) { Kind::Vtt } else { Kind::Other }
+    if has(&IMAGES) { Kind::Image } else if has(&AUDIO) { Kind::Audio } else if has(&VTT) { Kind::Vtt } else if e == "json" { Kind::Sheet } else { Kind::Other }
 }
 
 /// 고른 파일을 읽은 결과.
@@ -45,7 +45,6 @@ pub enum Data {
     Image { bytes: Arc<Vec<u8>>, size: [u32; 2] },
     Audio { bytes: Arc<Vec<u8>>, secs: f32 },
     Vtt { bytes: Arc<Vec<u8>>, size: [u32; 2], scene: Box<Scene> },
-    Sheet(Box<Sheet>),
     Text(String),
 }
 
@@ -114,7 +113,7 @@ impl Assets {
             Purpose::Map => ("맵 이미지 고르기", &IMAGES),
             Purpose::Audio { .. } => ("음원 고르기", &AUDIO),
             Purpose::Vtt => ("Universal VTT 맵 고르기", &VTT),
-            Purpose::Sheet => ("시트 양식 고르기", &["json"]),
+            Purpose::Sheet => ("캐릭터 JSON 고르기", &["json"]),
             Purpose::Script => ("Lua 스크립트 고르기", &["lua"]),
             _ => ("이미지 고르기", &IMAGES),
         };
@@ -285,8 +284,7 @@ fn read(path: PathBuf, purpose: Purpose, side: u32) -> Result<Read, String> {
             Data::Vtt { bytes, size, scene: Box::new(scene) }
         }
         Purpose::Audio { .. } => { let bytes = Arc::new(bytes); let secs = crate::sound::duration(bytes.clone()).map_err(fail)?; Data::Audio { bytes, secs } }
-        Purpose::Sheet => Data::Sheet(Box::new(Sheet::from_json(&text(bytes)?).map_err(fail)?)),
-        Purpose::Script => Data::Text(text(bytes)?),
+        Purpose::Sheet | Purpose::Script => Data::Text(text(bytes)?),
     };
     Ok((Picked { purpose, name, data }, shown))
 }

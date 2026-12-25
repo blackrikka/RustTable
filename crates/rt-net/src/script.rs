@@ -101,7 +101,8 @@ fn environment(st: &Rc<RefCell<State>>, cmds: &Commands) -> mlua::Result<Lua> {
             let t = lua.create_table()?;
             t.set("total", r.total)?;
             t.set("detail", r.detail.as_str())?;
-            t.set("success", match r.outcome { Outcome::Check(ok) => ok, Outcome::Successes => r.total > 0, Outcome::Sum => true })?;
+            t.set("success", r.outcome.success(r.total))?;
+            if let Outcome::Level(g) = r.outcome { t.set("level", g.name())?; }
             t.set("dice", r.dice.iter().map(|d| d.value).collect::<Vec<_>>())?;
             if show { s.borrow_mut().push(Effect::Roll(label.unwrap_or_default().chars().take(40).collect(), r))?; }
             Ok(t)

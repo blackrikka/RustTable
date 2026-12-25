@@ -82,7 +82,7 @@ fn wrong_gm_key_is_not_gm() {
     let h = host("", 4);
     let c = Client::connect(Login { addr: format!("127.0.0.1:{}", h.port), name: "가짜".into(), password: "".into(), gm_key: Some("x".into()) }, || {}).unwrap();
     welcome(&c);
-    c.send(ClientMsg::PutToken(token(Control::Anyone)));
+    c.send(ClientMsg::SetMap(None));
     assert!(notice(&c).contains("GM만"));
 }
 
@@ -95,7 +95,7 @@ fn tokens_sync_with_permissions_and_late_join() {
     welcome(&a);
     let b = login(&h, "카일", "", false);
     welcome(&b);
-    gm.send(ClientMsg::PutToken(token(Control::Player("리아".into()))));
+    gm.send(ClientMsg::PutToken(token(Control::GmOnly)));
     let t = token_set(&a);
     token_set(&b);
     assert_eq!(t.pos, [105.0, 105.0]);
@@ -107,10 +107,26 @@ fn tokens_sync_with_permissions_and_late_join() {
     assert_eq!(moved(&b), [245.0, 245.0]);
     assert_eq!(moved(&a), [245.0, 245.0]);
 
-    // 권한이 없으면 원래 위치로 되돌려진다.
+    // 토큰 레이어의 토큰은 누구나 고칠 수 있지만, 층과 시야 주인은 그대로 남는다.
+    b.send(ClientMsg::PutToken(Token { name: "겁쟁이".into(), layer: Layer::Gm, control: Control::Player("카일".into()), ..t.clone() }));
+    let e = token_set(&a);
+    assert_eq!((e.name.as_str(), e.layer, e.control), ("겁쟁이", Layer::Token, Control::GmOnly));
+    token_set(&b);
+    b.send(ClientMsg::PutToken(token(Control::Anyone)));
+    assert!(notice(&b).contains("토큰 레이어"));
+    b.send(ClientMsg::RemoveToken(t.id));
+    assert!(notice(&b).contains("GM만"));
+
+    // 맵 레이어로 옮기면 보기만 하고, 끌어도 원래 위치로 되돌려진다.
+    gm.send(ClientMsg::PutToken(Token { layer: Layer::Map, ..t.clone() }));
+    (token_set(&a), token_set(&b));
     b.send(ClientMsg::MoveToken { id: t.id, pos: [0.0, 0.0], done: true });
     assert_eq!(moved(&b), [245.0, 245.0]);
-    assert!(notice(&b).contains("권한"));
+    assert!(notice(&b).contains("맵 레이어"));
+    b.send(ClientMsg::PutToken(t.clone()));
+    assert!(notice(&b).contains("토큰 레이어"));
+    gm.send(ClientMsg::PutToken(t.clone()));
+    (token_set(&a), token_set(&b));
     a.send(ClientMsg::MoveToken { id: t.id, pos: [f32::NAN, 0.0], done: true });
     assert_eq!(moved(&a), [245.0, 245.0]);
 
@@ -389,7 +405,7 @@ fn handouts_tracker_scenes_and_music() {
     let b = login(&h, "카일", "", false);
     welcome(&b);
     let hand = |e| if let Event::Msg(ServerMsg::Handout { handout, popup }) = e { Some((handout, popup)) } else { None };
-    let letter = Handout { id: 0, title: "편지".into(), text: "자정에 오라".into(), image: None, shared: false, notes: Default::default() };
+    let letter = Handout { id: 0, title: "편지".into(), text: "자정에 오라".into(), image: None, shared: false, to: Default::default(), notes: Default::default() };
     gm.send(ClientMsg::PutHandout(letter));
     let (mut l, _) = wait(&gm, "핸드아웃", hand);
     assert!(!sync(&gm, &a, "1").iter().any(|m| matches!(m, ServerMsg::Handout { .. })));
@@ -474,4 +490,115 @@ fn invite_code_connects_over_the_internet() {
     first(&a).unwrap();
     a.send(ClientMsg::Say("인터넷 너머에서".into()));
     chats_until(&a, "인터넷 너머에서");
+}
+
+#[test]
+fn handouts_reach_only_the_people_who_know() {
+    let dir = Temp::new("hand");
+    let cfg = || HostConfig { file: Some(dir.file()), ..config("", 4) };
+    let hand = |e| if let Event::Msg(ServerMsg::Handout { handout, popup }) = e { Some((handout, popup)) } else { None };
+    let h = Host::start(cfg()).unwrap();
+    let gm = login(&h, "마스터", "", true);
+    welcome(&gm);
+    let (a, b) = (login(&h, "리아", "", false), login(&h, "카일", "", false));
+    (welcome(&a), welcome(&b));
+    let mut l = Handout { id: 0, title: "편지".into(), text: "너만 알아라".into(), image: None, shared: false, to: ["리아".to_string(), "나중에".into()].into(), notes: Default::default() };
+    gm.send(ClientMsg::PutHandout(l.clone()));
+    let (got, popup) = wait(&a, "리아에게", hand);
+    // 받은 사람은 다른 누가 아는지 모른다.
+    assert!(popup && got.to.len() == 1);
+    l = wait(&gm, "GM", hand).0;
+    assert_eq!(l.to.len(), 2);
+    assert!(!sync(&gm, &b, "1").iter().any(|m| matches!(m, ServerMsg::Handout { .. })));
+    b.send(ClientMsg::Note { handout: l.id, text: "?".into() });
+    assert!(notice(&b).contains("볼 수 없습니다"));
+
+    // 이름만 바꾸면 이미 아는 사람에게 다시 띄우지 않는다.
+    l.title = "불탄 편지".into();
+    gm.send(ClientMsg::PutHandout(l.clone()));
+    let (got, popup) = wait(&a, "새 이름", hand);
+    assert!(!popup && got.title == "불탄 편지");
+    // 전체 공개는 새로 알게 된 사람에게만 띄우고, 거두면 따로 알려 준 사람만 남는다.
+    gm.send(ClientMsg::PutHandout(Handout { shared: true, ..l.clone() }));
+    assert!(!wait(&a, "공개", hand).1 && wait(&b, "공개", hand).1);
+    gm.send(ClientMsg::PutHandout(l.clone()));
+    wait(&b, "거둠", |e| matches!(e, Event::Msg(ServerMsg::HandoutRemoved(_))).then_some(()));
+    assert!(sync(&gm, &a, "2").iter().any(|m| matches!(m, ServerMsg::Handout { .. })));
+    gm.send(ClientMsg::PutHandout(Handout { title: " ".into(), ..l }));
+    assert!(notice(&gm).contains("이름"));
+    drop((gm, a, b, h));
+
+    // 다시 열어도 누가 아는지, 누가 들어왔었는지 남는다.
+    let h = Host::start(cfg()).unwrap();
+    let v = view(&login(&h, "마스터", "", true));
+    assert_eq!((v.handouts[0].to.len(), v.gm.unwrap().roster), (2, vec!["리아".to_string(), "카일".into()]));
+    assert_eq!(view(&login(&h, "나중에", "", false)).handouts.len(), 1);
+    assert!(view(&login(&h, "카일", "", false)).handouts.is_empty());
+}
+
+#[test]
+fn characters_speak_roll_lose_sanity_and_grow() {
+    let h = host("", 4);
+    let gm = login(&h, "마스터", "", true);
+    welcome(&gm);
+    let (a, b) = (login(&h, "리아", "", false), login(&h, "카일", "", false));
+    (welcome(&a), welcome(&b));
+    let sheet = |e| if let Event::Msg(ServerMsg::Sheet(s)) = e { Some(s) } else { None };
+    let chat = |e| if let Event::Msg(ServerMsg::Chat(c)) = e { (!matches!(c.body, ChatBody::System(_))).then_some(c) } else { None };
+    let mut s = Sheet { name: "한세아".into(), ..rt_core::coc::template() };
+    s.field_mut("이성").unwrap().value = Value::Pool(60, 99);
+    s.field_mut("관찰력").unwrap().mark = true;
+    s.field_mut("듣기").unwrap().value = Value::Number(0);
+    s.field_mut("듣기").unwrap().mark = true;
+    a.send(ClientMsg::PutSheet(s));
+    let mut s = wait(&a, "시트", sheet);
+
+    a.send(ClientMsg::SayAs(s.id, "누구 있어요?".into()));
+    let c = wait(&b, "대사", chat);
+    assert_eq!((c.from.as_str(), c.speaker.as_str()), ("리아", "한세아"));
+    // 이름을 바꾸면 바뀐 이름으로 말한다.
+    s.name = "한세아(변장)".into();
+    a.send(ClientMsg::PutSheet(s.clone()));
+    a.send(ClientMsg::RollAs { sheet: s.id, label: "관찰력".into(), expr: "cc(1)<=25".into(), secret: false });
+    let c = wait(&b, "굴림", chat);
+    assert!(c.speaker == "한세아(변장)" && matches!(&c.body, ChatBody::Roll { roll, .. } if matches!(roll.outcome, rt_core::dice::Outcome::Level(_)) && roll.dice.len() == 2));
+    b.send(ClientMsg::SayAs(s.id, "사칭".into()));
+    assert!(notice(&b).contains("권한"));
+    b.send(ClientMsg::Grow(s.id));
+    assert!(notice(&b).contains("권한"));
+
+    // 비밀 이성 판정은 남에게 새지 않고, 잃은 만큼 시트에 남는다.
+    a.send(ClientMsg::Sanity { sheet: s.id, bonus: 0, pass: "5".into(), fail: "6+1".into(), secret: true });
+    let now = wait(&a, "이성", |e| sheet(e).and_then(|s| if let Value::Pool(n, 99) = s.field("이성").unwrap().value { (n < 60).then_some(n) } else { None }));
+    assert!(now == 55 || now == 53, "{now}");
+    assert!(notice(&a).contains("일시적 광기"));
+    assert!(!sync(&gm, &b, "1").iter().any(|m| matches!(m, ServerMsg::Chat(_) | ServerMsg::Sheet(_))));
+    a.send(ClientMsg::Sanity { sheet: s.id, bonus: 0, pass: "0".into(), fail: "많이".into(), secret: false });
+    notice(&a);
+
+    // 0인 기능은 반드시 성장하고, 표시는 지워진다.
+    a.send(ClientMsg::Grow(s.id));
+    let g = wait(&a, "성장", |e| sheet(e).filter(|s| !s.field("듣기").unwrap().mark && s.field("듣기").unwrap().value != Value::Number(0)));
+    assert!(!g.field("관찰력").unwrap().mark && matches!(g.field("듣기").unwrap().value, Value::Number(1..=10)));
+    a.send(ClientMsg::Grow(s.id));
+    assert!(notice(&a).contains("표시"));
+}
+
+#[test]
+fn players_may_upload_small_token_pictures_only() {
+    let h = host("", 4);
+    let gm = login(&h, "마스터", "", true);
+    welcome(&gm);
+    let a = login(&h, "리아", "", false);
+    welcome(&a);
+    gm.send(ClientMsg::PutToken(token(Control::GmOnly)));
+    let t = token_set(&a);
+    let img = Arc::new(vec![5u8; 300_000]);
+    let hash = a.upload(img.clone());
+    a.send(ClientMsg::PutToken(Token { image: Some(hash), ..t }));
+    assert_eq!(wait(&gm, "그림", |e| if let Event::Msg(ServerMsg::TokenSet(t)) = e { t.image } else { None }), hash);
+    gm.send(ClientMsg::WantAsset(hash));
+    assert_eq!(wait(&gm, "에셋", |e| if let Event::Asset(_, b) = e { Some(b) } else { None }), *img);
+    a.upload(Arc::new(vec![1; MAX_PLAYER_ASSET + 1]));
+    assert!(closed(&a).contains("끊어"));
 }

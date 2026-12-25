@@ -1,7 +1,7 @@
 //! GM의 PC에서 도는 호스트. 상태는 [`Room`] 태스크 하나만 고치므로 잠금이 없다.
 use crate::{proof, proto::*, script::{self, Effect}, store::{Store, AUTO_LABEL}, wire::{self, Assembler, Blob, Frame, Progress}};
 use rand::{Rng, RngCore};
-use rt_core::{campaign::*, dice, sheet::Sheet, table::*};
+use rt_core::{campaign::*, coc, dice, sheet::{Sheet, Value}, table::*};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
@@ -199,7 +199,7 @@ async fn connection(mut r: impl AsyncRead + Unpin + Send + 'static, mut w: impl 
         };
         let ev = match frame {
             Ok(Ok(Frame::Msg(m))) => Event::Msg(id, m),
-            Ok(Ok(Frame::Chunk { hash, total, data })) if gm => match assembler.push(hash, total, &data) {
+            Ok(Ok(Frame::Chunk { hash, total, data })) if gm || total as usize <= MAX_PLAYER_ASSET => match assembler.push(hash, total, &data) {
                 Ok(Progress::Done(bytes)) => Event::Asset(hash, bytes),
                 Ok(Progress::Partial(_)) => continue,
                 Err(_) => break,
@@ -341,10 +341,13 @@ impl Room {
         let id = self.next_player;
         self.next_player += 1;
         let player = Player { id, name: name.clone(), gm };
+        let new = !gm && self.c.roster.insert(name.clone());
+        self.dirty |= new;
         self.peers.insert(id, Peer { player: player.clone(), msgs, blobs });
         self.send(id, ServerMsg::Welcome { you: id, room: self.c.name.clone(), players: self.players(), view: Box::new(self.view(&player)) });
         self.send(id, ServerMsg::Preload(self.effects()));
         self.broadcast(ServerMsg::Players(self.players()));
+        if new { self.send_gm(); }
         self.system(format!("{name} 님이 들어왔습니다"));
         Some(id)
     }
@@ -380,6 +383,7 @@ impl Room {
             active: self.c.active,
             tracks: self.c.tracks.clone(),
             scripts: self.c.scripts.clone(),
+            roster: self.c.roster.iter().cloned().collect(),
             snapshots: self.store.as_ref().map(|s| s.snapshots()).unwrap_or_default(),
         }
     }
@@ -410,7 +414,7 @@ impl Room {
     }
 
     fn system(&mut self, text: String) {
-        self.chat(ChatEntry { from: String::new(), gm: false, body: ChatBody::System(text) });
+        self.chat(ChatEntry { from: String::new(), speaker: String::new(), gm: false, body: ChatBody::System(text) });
     }
 
     fn play(&mut self, t: Option<Track>) {
@@ -435,13 +439,69 @@ impl Room {
     }
 
     fn handle(&mut self, p: &Player, m: ClientMsg) -> Result<(), String> {
-        let say = |body| ChatEntry { from: p.name.clone(), gm: p.gm, body };
+        let say = |body| ChatEntry { from: p.name.clone(), speaker: String::new(), gm: p.gm, body };
+        let say_as = |speaker: String, body| ChatEntry { speaker, ..say(body) };
         match m {
             ClientMsg::Hello { .. } => {}
             ClientMsg::Heartbeat(t) => self.send(p.id, ServerMsg::Heartbeat(t)),
             ClientMsg::Say(text) => {
                 let text = clean_text(&text)?;
                 self.chat(say(ChatBody::Say(text)));
+            }
+            ClientMsg::SayAs(sheet, text) => {
+                let who = self.own_sheet(p, sheet)?.name.clone();
+                self.chat(say_as(who, ChatBody::Say(clean_text(&text)?)));
+            }
+            ClientMsg::RollAs { sheet, label, expr, secret } => {
+                let who = self.own_sheet(p, sheet)?.name.clone();
+                text_ok(&label, 40)?;
+                let mut rng = rand::rngs::OsRng;
+                let roll = dice::roll(&expr, &mut rng)?;
+                self.chat(say_as(who, ChatBody::Roll { label, roll, secret, seed: rng.gen() }));
+            }
+            ClientMsg::Sanity { sheet, bonus, pass, fail, secret } => {
+                let s = self.own_sheet(p, sheet)?;
+                let who = s.name.clone();
+                let Some(Value::Pool(now, max)) = s.field("이성").map(|f| f.value.clone()) else { return Err("이 시트에는 '이성' 칸이 없습니다".into()) };
+                let mut rng = rand::rngs::OsRng;
+                // 잃는 양이 잘못 적혔으면 판정을 굴리기 전에 알린다.
+                let most = dice::highest(&fail)?;
+                dice::highest(&pass)?;
+                let check = dice::roll(&if bonus == 0 { format!("cc<={now}") } else { format!("cc({bonus})<={now}") }, &mut rng)?;
+                let dice::Outcome::Level(g) = check.outcome else { return Ok(()) };
+                // 대실패하면 잃을 수 있는 가장 많은 양을 잃는다.
+                let loss = if g == dice::Grade::Fumble { dice::roll(&most.to_string(), &mut rng)? } else { dice::roll(if g.success() { &pass } else { &fail }, &mut rng)? };
+                let lost = loss.total.clamp(0, now.max(0));
+                self.chat(say_as(who.clone(), ChatBody::Roll { label: "이성 판정".into(), roll: check, secret, seed: rng.gen() }));
+                self.chat(say_as(who, ChatBody::Roll { label: format!("이성 상실 {now} → {}", now - lost), roll: loss, secret, seed: rng.gen() }));
+                if lost > 0 { self.set_field(sheet, "이성", Value::Pool(now - lost, max)); }
+                if lost >= 5 { self.send(p.id, ServerMsg::Notice("한 번에 이성을 5 이상 잃었습니다. 지능 판정에 성공하면 일시적 광기에 빠집니다.".into())); }
+            }
+            ClientMsg::Grow(sheet) => {
+                let mut s = self.own_sheet(p, sheet)?.clone();
+                let mut rng = rand::rngs::OsRng;
+                let mut lines = vec![];
+                for f in s.sections.iter_mut().flat_map(|x| &mut x.fields).filter(|f| f.mark) {
+                    f.mark = false;
+                    let Value::Number(n) = &mut f.value else { continue };
+                    if !coc::can_grow(&f.label) { continue; }
+                    let r = rng.gen_range(1..=100);
+                    if r > *n || r > 95 {
+                        let up = rng.gen_range(1..=10);
+                        lines.push(format!("{}: {r} 성공, {n} → {} (+{up})", f.label, *n + up));
+                        *n += up;
+                    } else { lines.push(format!("{}: {r} 실패, {n} 그대로", f.label)); }
+                }
+                if lines.is_empty() { return Err("성장 판정할 기능에 먼저 표시해 주세요".into()); }
+                self.c.sheets.insert(sheet, s.clone());
+                self.send_sheet(s.clone());
+                self.chat(say_as(s.name, ChatBody::Say(format!("성장 판정\n{}", lines.join("\n")))));
+            }
+            ClientMsg::PutToken(t) if !p.gm => {
+                let old = self.c.scene().tokens.get(&t.id).filter(|o| o.movable_by(p)).ok_or("토큰 레이어에 있는 토큰만 고칠 수 있습니다")?;
+                // 층과 시야의 주인을 바꾸면 숨겨진 것이 드러날 수 있어 GM에게만 맡긴다.
+                let t = Token { layer: old.layer, control: old.control.clone(), ..t };
+                return self.gm(ClientMsg::PutToken(t));
             }
             ClientMsg::Whisper { to, text } => {
                 let text = clean_text(&text)?;
@@ -467,10 +527,7 @@ impl Room {
                         Effect::Say(t) => self.chat(say(ChatBody::Say(t))),
                         Effect::Roll(label, roll) => self.chat(say(ChatBody::Roll { label, roll, secret: false, seed: rand::random() })),
                         Effect::Set { sheet, field, value } => {
-                            let Some(s) = self.c.sheets.get_mut(&sheet) else { continue };
-                            if let Some(f) = s.field_mut(&field) { f.value = value; }
-                            let s = s.clone();
-                            self.send_sheet(s);
+                            self.set_field(sheet, &field, value);
                         }
                     }
                 }
@@ -529,7 +586,7 @@ impl Room {
             }
             ClientMsg::Note { handout, text } => {
                 text_ok(&text, 4000)?;
-                let h = self.c.handouts.get_mut(&handout).filter(|h| h.shared || p.gm).ok_or("이 핸드아웃을 볼 수 없습니다")?;
+                let h = self.c.handouts.get_mut(&handout).filter(|h| p.gm || h.known_to(&p.name)).ok_or("이 핸드아웃을 볼 수 없습니다")?;
                 h.notes.insert(p.name.clone(), text);
                 let h = h.clone();
                 // 쓴 사람은 이미 알고 있다. 되돌려 보내면 입력 중인 글이 튄다.
@@ -541,11 +598,22 @@ impl Room {
         Ok(())
     }
 
+    fn own_sheet(&self, p: &Player, id: ItemId) -> Result<&Sheet, String> {
+        self.c.sheets.get(&id).filter(|s| s.control.allows(p)).ok_or("이 캐릭터를 쓸 권한이 없습니다".into())
+    }
+
+    fn set_field(&mut self, sheet: ItemId, field: &str, v: Value) {
+        let Some(s) = self.c.sheets.get_mut(&sheet) else { return };
+        if let Some(f) = s.field_mut(field) { f.value = v; }
+        let s = s.clone();
+        self.send_sheet(s);
+    }
+
     fn move_token(&mut self, p: &Player, id: TokenId, pos: Pt, done: bool) -> Result<(), String> {
         let s = self.c.scene_mut();
         let Some(t) = s.tokens.get(&id).filter(|t| t.visible_to(p)) else { return Ok(()) };
         let from = t.pos;
-        let refuse = if !valid_pos(pos) || !t.movable_by(p) { Some("이 토큰을 움직일 권한이 없습니다") }
+        let refuse = if !valid_pos(pos) || !t.movable_by(p) { Some("맵 레이어의 토큰은 GM만 움직일 수 있습니다") }
             else if !p.gm && s.move_blocked(from, pos) { Some("벽에 막혀 지나갈 수 없습니다") }
             else { None };
         if let Some(why) = refuse {
@@ -566,7 +634,7 @@ impl Room {
         Ok(())
     }
 
-    /// GM만 쓸 수 있는 메시지.
+    /// 권한을 확인한 뒤에 처리하는 메시지.
     fn gm(&mut self, m: ClientMsg) -> Result<(), String> {
         match m {
             ClientMsg::PutToken(mut t) => {
@@ -651,13 +719,14 @@ impl Room {
                 text_ok(&h.title, 60)?;
                 text_ok(&h.text, 20_000)?;
                 if h.id == 0 { limit(self.c.handouts.len(), 500, "핸드아웃은")?; h.id = self.c.new_id(); }
-                let old = self.c.handouts.get(&h.id);
+                if h.title.trim().is_empty() { return Err("핸드아웃 이름을 적어 주세요".into()); }
+                if h.to.len() > 200 || h.to.iter().any(|n| clean_name(n).is_err()) { return Err("공개할 사람이 올바르지 않습니다".into()); }
+                let old = self.c.handouts.get(&h.id).cloned();
                 // 메모는 플레이어가 쓰는 동안에도 바뀌므로 호스트의 것을 지킨다.
-                if let Some(o) = old { h.notes = o.notes.clone(); }
-                let fresh = h.shared && !old.is_some_and(|o| o.shared);
+                if let Some(o) = &old { h.notes = o.notes.clone(); }
                 self.c.handouts.insert(h.id, h.clone());
                 self.each(|p| Some(match h.view_for(p) {
-                    Some(v) => ServerMsg::Handout { handout: v, popup: fresh && !p.gm },
+                    Some(v) => ServerMsg::Handout { handout: v, popup: !p.gm && !old.as_ref().is_some_and(|o| o.known_to(&p.name)) },
                     None => ServerMsg::HandoutRemoved(h.id),
                 }));
             }

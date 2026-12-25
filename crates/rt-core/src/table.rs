@@ -36,10 +36,12 @@ impl Control {
 }
 
 /// 토큰이 놓이는 층. 아래에서 위로 그린다.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Layer {
-    /// 가구, 함정처럼 바닥에 놓이는 것.
-    Object,
+    /// 가구, 지형처럼 맵에 붙는 것. 플레이어는 보기만 한다.
+    #[serde(rename = "Object")]
+    Map,
+    /// 누구나 옮기고 고칠 수 있다.
     #[default]
     Token,
     /// 숨겨진 적과 메모. 플레이어에게는 보내지도 않는다.
@@ -56,9 +58,10 @@ pub struct Token {
     pub cells: f32,
     pub color: [u8; 3],
     pub image: Option<AssetHash>,
+    /// 이 토큰의 시야를 함께 보는 사람. 옮기는 권한은 층이 정한다.
     pub control: Control,
     pub layer: Layer,
-    /// 이 토큰의 눈으로 보는가. 조종하는 사람의 화면에 시야가 열린다.
+    /// 이 토큰의 눈으로 보는가. 주인의 화면에 시야가 열린다.
     pub sees: bool,
     /// 어둠 속에서도 보이는 거리 (칸).
     pub darkvision: f32,
@@ -76,7 +79,10 @@ impl Default for Token {
 }
 
 impl Token {
-    pub fn movable_by(&self, p: &Player) -> bool { self.control.allows(p) }
+    /// 옮기고 고칠 수 있는가.
+    pub fn movable_by(&self, p: &Player) -> bool { p.gm || self.layer == Layer::Token }
+    /// 이 사람의 토큰인가. 시야가 가려질 때 이 토큰의 눈으로 본다.
+    pub fn owned_by(&self, p: &Player) -> bool { self.control.allows(p) }
     pub fn visible_to(&self, p: &Player) -> bool { p.gm || self.layer != Layer::Gm }
     pub fn valid(&self) -> bool {
         valid_pos(self.pos) && (0.25..=20.0).contains(&self.cells) && (0.0..=200.0).contains(&self.darkvision) && (0.0..=200.0).contains(&self.light)

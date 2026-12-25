@@ -12,7 +12,7 @@ const SEND_EVERY: Duration = Duration::from_millis(40);
 pub enum Tool { Select, Measure, Ping, Pen, Line, Circle, Cone, Erase, Wall, Door, Window, Light }
 
 const TOOLS: [(Tool, &str, &str); 12] = [
-    (Tool::Select, "선택", "토큰을 고르고 끌어 옮깁니다. GM은 문을 눌러 여닫습니다."),
+    (Tool::Select, "선택", "토큰을 고르고 끌어 옮깁니다. GM은 고른 레이어의 토큰만 잡고, 문을 눌러 여닫습니다."),
     (Tool::Measure, "측정", "끌어서 거리를 잽니다"),
     (Tool::Ping, "핑", "누른 곳을 모두에게 알립니다"),
     (Tool::Pen, "펜", "끌어서 자유롭게 그립니다"),
@@ -30,6 +30,13 @@ const TOOLS: [(Tool, &str, &str); 12] = [
 const KEYS: [(Key, &str); 12] = [
     (Key::Num1, "1"), (Key::Num2, "2"), (Key::Num3, "3"), (Key::Num4, "4"), (Key::Num5, "5"), (Key::Num6, "6"),
     (Key::Num7, "7"), (Key::Num8, "8"), (Key::Num9, "9"), (Key::Num0, "0"), (Key::Minus, "-"), (Key::Equals, "="),
+];
+
+/// GM이 골라 다루는 레이어와 단축키.
+pub const LAYERS: [(Layer, &str, &str, &str); 3] = [
+    (Layer::Map, "맵", "Q", "플레이어는 보기만 하고 만질 수 없습니다"),
+    (Layer::Token, "토큰", "W", "누구나 옮기고 고칠 수 있습니다"),
+    (Layer::Gm, "GM", "E", "GM에게만 보입니다"),
 ];
 
 /// 판에서 눌렀지만 다른 패널이 처리할 일.
@@ -54,6 +61,11 @@ pub struct Board {
     pub selected: Option<TokenId>,
     pub light: Option<ItemId>,
     pub color: [u8; 3],
+    /// GM이 지금 다루는 레이어. 다른 레이어의 토큰은 눌러도 잡히지 않는다.
+    pub layer: Layer,
+    /// GM 화면에서 잠시 감춘 레이어.
+    pub hidden: HashSet<Layer>,
+    gm: bool,
     /// GM이 플레이어가 보는 모습을 확인하는 중인가.
     pub preview: bool,
     fit_wanted: bool,
@@ -72,7 +84,7 @@ impl Default for Board {
     fn default() -> Self {
         Board {
             center: Pos2::ZERO, zoom: 1.0, tool: Tool::Select, drag: None, stroke: vec![], wall_from: None, shown: HashMap::new(), selected: None, light: None,
-            color: [201, 74, 48], preview: false, fit_wanted: true, pings: vec![], fog: Fog::default(), scene_no: 0, rev: 0, sight: None, effects: true, ask: None, menu: (Pos2::ZERO, None),
+            color: [201, 74, 48], layer: Layer::Token, hidden: HashSet::new(), gm: false, preview: false, fit_wanted: true, pings: vec![], fog: Fog::default(), scene_no: 0, rev: 0, sight: None, effects: true, ask: None, menu: (Pos2::ZERO, None),
         }
     }
 }
@@ -94,10 +106,15 @@ impl Board {
         self.shown.clear();
         (self.drag, self.selected, self.light, self.wall_from) = (None, None, None, None);
     }
+    pub fn use_layer(&mut self, l: Layer) {
+        if self.layer != l { (self.layer, self.selected, self.drag) = (l, None, None); }
+        self.hidden.remove(&l);
+    }
     pub fn ping(&mut self, by: String, at: Pt) { self.pings.push((by, at.into(), Instant::now())); }
 
     pub fn show(&mut self, ui: &mut Ui, scene: &Scene, assets: &Assets, tracker: &Tracker, me: &Player) -> Vec<ClientMsg> {
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        self.gm = me.gm;
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, FIELD);
 
@@ -152,6 +169,7 @@ impl Board {
         self.show_pings(&painter, rect);
         if self.tool == Tool::Select { resp.context_menu(|ui| self.menu(ui, scene, me, &mut out)); }
         self.zoom_buttons(ui, rect);
+        if me.gm { self.layer_buttons(ui, rect, scene); }
         out
     }
 
@@ -165,18 +183,33 @@ impl Board {
             ui.label(heading(&t.name));
             if item(ui, "속성 고치기".into()) { self.ask = Some(Ask::Edit(t.id)); }
             if item(ui, "전투에 넣기".into()) { self.ask = Some(Ask::Fight(t.id)); }
-            let hidden = t.layer == Layer::Gm;
-            if t.layer != Layer::Object && item(ui, if hidden { "플레이어에게 보이기" } else { "플레이어에게 숨기기" }.into()) {
-                out.push(ClientMsg::PutToken(Token { layer: if hidden { Layer::Token } else { Layer::Gm }, ..t.clone() }));
+            for (l, name, ..) in LAYERS.iter().filter(|l| l.0 != t.layer) {
+                let tail = if *l == Layer::Gm { " (숨기기)" } else { "" };
+                if item(ui, format!("{name} 레이어로 옮기기{tail}").into()) { out.push(ClientMsg::PutToken(Token { layer: *l, ..t.clone() })); self.selected = None; }
             }
             if item(ui, "똑같이 하나 더".into()) { out.push(ClientMsg::PutToken(Token { id: 0, pos: [t.pos[0] + t.cells.max(1.0) * scene.grid.cell, t.pos[1]], ..t.clone() })); }
             if item(ui, RichText::new("삭제").color(RED_TEXT)) { out.push(ClientMsg::RemoveToken(t.id)); }
         } else {
+            if let Some(t) = id.and_then(|id| scene.tokens.get(&id)).filter(|t| !me.gm && t.movable_by(me)) { if item(ui, format!("{} 고치기", t.name).into()) { self.ask = Some(Ask::Edit(t.id)); } }
             if me.gm && item(ui, "여기에 새 토큰".into()) { self.ask = Some(Ask::NewToken(clamp(at))); }
             if item(ui, "여기를 알리기 (핑)".into()) { out.push(ClientMsg::MapPing(clamp(at))); }
             if item(ui, "맵 전체 보기".into()) { self.fit(); }
         }
         if done { ui.close_menu(); }
+    }
+
+    /// 판 왼쪽 위에서 다룰 레이어를 바로 바꾼다.
+    fn layer_buttons(&mut self, ui: &mut Ui, rect: Rect, scene: &Scene) {
+        let area = Rect::from_min_size(rect.left_top() + vec2(10.0, 10.0), vec2(330.0, 44.0));
+        ui.allocate_new_ui(UiBuilder::new().max_rect(area).layout(Layout::left_to_right(Align::Center)), |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            for (l, name, key, tip) in LAYERS {
+                let n = scene.tokens.values().filter(|t| t.layer == l).count();
+                let r = tile(ui, vec2(96.0, 42.0), &format!("{name} {n}"), "", self.layer == l);
+                ui.painter().text(r.rect.left_top() + vec2(7.0, 3.0), Align2::LEFT_TOP, key, FontId::proportional(10.0), if self.layer == l { INK } else { MUTED });
+                if r.on_hover_text(format!("{name} 레이어 다루기 ({key})\n{tip}")).clicked() { self.use_layer(l); }
+            }
+        });
     }
 
     fn zoom_buttons(&mut self, ui: &mut Ui, rect: Rect) {
@@ -195,12 +228,13 @@ impl Board {
         for ((key, _), (tool, ..)) in KEYS.iter().zip(TOOLS).take(if me.gm { 12 } else { 8 }) {
             if i.key_pressed(*key) { (self.tool, self.wall_from) = (tool, None); }
         }
+        if me.gm { for (k, l) in [Key::Q, Key::W, Key::E].iter().zip(LAYERS) { if i.key_pressed(*k) { self.use_layer(l.0); } } }
         if i.key_pressed(Key::F) { self.fit(); }
         let g = scene.grid.cell;
         let step = [(Key::ArrowLeft, -g, 0.0), (Key::ArrowRight, g, 0.0), (Key::ArrowUp, 0.0, -g), (Key::ArrowDown, 0.0, g)]
             .into_iter().filter(|(k, ..)| i.key_pressed(*k)).fold(Vec2::ZERO, |v, (_, x, y)| v + vec2(x, y));
         // 고른 토큰이 없으면 내 토큰이 하나뿐일 때 그것을 움직인다.
-        let mut mine = scene.tokens.values().filter(|t| !me.gm && t.movable_by(me) && t.layer != Layer::Object);
+        let mut mine = scene.tokens.values().filter(|t| !me.gm && t.movable_by(me) && t.owned_by(me));
         let only = match (mine.next(), mine.next()) { (Some(t), None) => Some(t.id), _ => None };
         let Some(t) = self.selected.or(only).and_then(|id| scene.tokens.get(&id)).filter(|t| step != Vec2::ZERO && self.drag.is_none() && t.movable_by(me)) else { return vec![] };
         self.selected = Some(t.id);
@@ -228,11 +262,14 @@ impl Board {
         }
     }
 
+    /// 지금 만질 수 있는 토큰인가. GM은 고른 레이어만, 플레이어는 토큰 레이어만 만진다.
+    fn reachable(&self, t: &Token) -> bool { t.layer == if self.gm { self.layer } else { Layer::Token } }
+
     /// 위에 그려진 토큰부터 찾는다.
     fn hit(&self, scene: &Scene, at: Pos2, want: impl Fn(&Token) -> bool) -> Option<TokenId> {
         let hidden = self.sight.as_ref().filter(|s| s.3.masked).map(|s| s.4.clone());
         scene.tokens.values()
-            .filter(|t| want(t) && hidden.as_ref().map_or(true, |s| s.contains(&t.id)))
+            .filter(|t| want(t) && !(self.gm && self.hidden.contains(&t.layer)) && hidden.as_ref().map_or(true, |s| s.contains(&t.id)))
             .filter(|t| at.distance(t.pos.into()) <= radius(t, scene).max(8.0 / self.zoom))
             .max_by_key(|t| (t.layer, t.id)).map(|t| t.id)
     }
@@ -244,12 +281,12 @@ impl Board {
         let click = resp.clicked().then(|| resp.interact_pointer_pos()).flatten().map(|p| self.to_map(rect, p));
         if self.tool == Tool::Select {
             if let Some(p) = resp.interact_pointer_pos().map(|p| self.to_map(rect, p)) {
-                let id = self.hit(scene, p, |_| true);
+                let id = self.hit(scene, p, |t| self.reachable(t));
                 if resp.secondary_clicked() {
                     self.menu = (p, id);
                     if id.is_some() { self.selected = id; }
                 }
-                if let (Some(id), true, true) = (id, me.gm, resp.double_clicked()) { self.ask = Some(Ask::Edit(id)); }
+                if let (Some(id), true) = (id, resp.double_clicked()) { self.ask = Some(Ask::Edit(id)); }
             }
         }
         match self.tool {
@@ -321,7 +358,7 @@ impl Board {
 
     fn click(&mut self, scene: &Scene, at: Pos2, me: &Player, out: &mut Vec<ClientMsg>) {
         let pick = 8.0 / self.zoom;
-        self.selected = self.hit(scene, at, |_| true);
+        self.selected = self.hit(scene, at, |t| self.reachable(t));
         self.light = None;
         if self.selected.is_some() || !me.gm { return; }
         self.light = scene.lights.iter().find(|(_, l)| at.distance(l.pos.into()) < pick * 1.5).map(|(i, _)| *i);
@@ -353,7 +390,7 @@ impl Board {
     fn move_things(&mut self, ui: &Ui, resp: &Response, rect: Rect, scene: &Scene, me: &Player, out: &mut Vec<ClientMsg>) {
         if resp.drag_started_by(PointerButton::Primary) {
             if let Some(at) = ui.input(|i| i.pointer.press_origin()).map(|o| self.to_map(rect, o)) {
-                let token = self.hit(scene, at, |t| t.movable_by(me)).map(|id| (Held::Token(id), scene.tokens[&id].pos));
+                let token = self.hit(scene, at, |t| self.reachable(t)).map(|id| (Held::Token(id), scene.tokens[&id].pos));
                 let light = || scene.lights.iter().find(|(_, l)| me.gm && at.distance(l.pos.into()) < 12.0 / self.zoom).map(|(i, l)| (Held::Light(*i), l.pos));
                 if let Some((what, pos)) = token.or_else(light) {
                     match what { Held::Token(id) => self.selected = Some(id), Held::Light(id) => (self.selected, self.light) = (None, Some(id)) }
@@ -393,10 +430,10 @@ impl Board {
 
     /// 이 토큰의 눈으로 보고 있는가. GM은 미리보기에서 고른 토큰이나 플레이어의 토큰으로 본다.
     fn is_eye(&self, t: &Token, me: &Player) -> bool {
-        if me.gm { self.selected.map_or(t.control != rt_core::table::Control::GmOnly, |p| p == t.id) } else { t.movable_by(me) }
+        if me.gm { self.selected.map_or(t.control != rt_core::table::Control::GmOnly, |p| p == t.id) } else { t.owned_by(me) }
     }
     /// 다루고 있는 토큰은 벽에 붙거나 어두운 곳에 있어도 가려지지 않는다.
-    fn above_fog(&self, t: &Token, me: &Player) -> bool { t.layer != Layer::Object && ((me.gm && !self.preview) || self.is_eye(t, me)) }
+    fn above_fog(&self, t: &Token, me: &Player) -> bool { t.layer != Layer::Map && ((me.gm && !self.preview) || self.is_eye(t, me)) }
     /// 시야에 가려져 있으면 이름도 알려 주지 않는다.
     pub fn visible(&self, id: TokenId) -> bool { self.sight.as_ref().map_or(true, |s| !s.3.masked || s.4.contains(&id)) }
 
@@ -412,7 +449,7 @@ impl Board {
             let walls = sight::sight_walls(scene);
             let far = scene.map.as_ref().map_or(8000.0, |m| (m.size[0] as f32).hypot(m.size[1] as f32));
             let mine = |t: &Token| self.is_eye(t, me);
-            let eyes: Vec<&Token> = scene.tokens.values().filter(|t| t.sees && t.layer != Layer::Object && mine(t)).collect();
+            let eyes: Vec<&Token> = scene.tokens.values().filter(|t| t.sees && t.layer != Layer::Map && mine(t)).collect();
             s.eyes = eyes.iter().map(|t| Beam { center: t.pos, area: sight::visible_area(t.pos, far, &walls), radius: t.darkvision * cell, color: [1.0; 3] }).collect();
             if !scene.daylight {
                 let carried = scene.tokens.values().filter(|t| t.light > 0.0).map(|t| (t.pos, t.light, [255, 206, 140]));
@@ -420,7 +457,7 @@ impl Board {
                     .map(|(center, r, c)| Beam { center, area: sight::visible_area(center, r * cell, &walls), radius: r * cell, color: c.map(|v| v as f32 / 255.0) }).collect();
             }
             if masked {
-                seen = scene.tokens.values().filter(|t| t.layer == Layer::Object || mine(t) || eyes.iter().any(|e| sight::can_see(scene, &walls, e, t.pos))).map(|t| t.id).collect();
+                seen = scene.tokens.values().filter(|t| t.layer == Layer::Map || mine(t) || eyes.iter().any(|e| sight::can_see(scene, &walls, e, t.pos))).map(|t| t.id).collect();
             }
         }
         self.sight = Some((self.rev, self.preview, picked, Arc::new(s), Arc::new(seen)));
@@ -464,7 +501,7 @@ impl Board {
         let ease = 1.0 - (-ui.input(|i| i.stable_dt).min(0.1) * 18.0).exp();
         let hovered = hover.and_then(|p| self.hit(scene, self.to_map(rect, p), |_| true));
         let turn = tracker.current().and_then(|e| e.token);
-        let mut order: Vec<&Token> = scene.tokens.values().filter(|t| self.above_fog(t, me) == above && seen.map_or(true, |s| s.contains(&t.id)) && !(self.preview && t.layer == Layer::Gm)).collect();
+        let mut order: Vec<&Token> = scene.tokens.values().filter(|t| self.above_fog(t, me) == above && seen.map_or(true, |s| s.contains(&t.id)) && !(self.preview && t.layer == Layer::Gm) && !(self.gm && self.hidden.contains(&t.layer))).collect();
         order.sort_by_key(|t| (t.layer, t.id));
         for t in order {
             let held = self.drag.as_ref().filter(|d| d.what == Held::Token(t.id)).map(|d| Pos2::from(d.pos));
@@ -478,9 +515,10 @@ impl Board {
             let r = radius(t, scene) * self.zoom;
             if !rect.expand(r + 40.0).contains(c) { continue; }
             // 플레이어에게 보이지 않는 토큰은 반투명하게 그려 구분한다.
-            let a = if t.layer == Layer::Gm { 0.5 } else { 1.0 };
+            // 맵 레이어를 다룰 때는 위에 있는 토큰을 흐리게 해 아래가 보이게 한다.
+            let a = if t.layer == Layer::Gm { 0.5 } else if self.gm && !self.preview && self.layer == Layer::Map && t.layer == Layer::Token { 0.45 } else { 1.0 };
             let col = color(t.color).gamma_multiply(a);
-            let object = t.layer == Layer::Object;
+            let object = t.layer == Layer::Map;
             if !object { painter.circle_filled(c + vec2(0.0, r * 0.08), r, Color32::from_black_alpha((100.0 * a) as u8)); }
             if turn == Some(t.id) {
                 let pulse = (ui.input(|i| i.time) as f32 * 4.0).sin() * 0.5 + 0.5;
@@ -508,14 +546,16 @@ impl Board {
             if self.selected == Some(t.id) { painter.circle_stroke(c, r + 3.0, Stroke::new(2.0_f32, Color32::WHITE)); }
             let near = hovered == Some(t.id) || self.selected == Some(t.id);
             if near || (r > 14.0 && !object) {
-                let y = self.tag(painter, c + vec2(0.0, r + 6.0), &t.name, TEXT);
+                let other = near && self.gm && t.layer != self.layer;
+                let name = if other { format!("{} · {} 레이어", t.name, LAYERS.iter().find(|l| l.0 == t.layer).unwrap().1) } else { t.name.clone() };
+                let y = self.tag(painter, c + vec2(0.0, r + 6.0), &name, if other { MUTED } else { TEXT });
                 let marks: Vec<String> = tracker.entries.iter().filter(|e| e.token == Some(t.id)).flat_map(|e| &e.conditions).map(|c| match c.turns { Some(n) => format!("{} {n}", c.name), None => c.name.clone() }).collect();
                 if !marks.is_empty() { self.tag(painter, pos2(c.x, y + 4.0), &marks.join(" · "), RED_TEXT); }
             }
         }
         if self.tool != Tool::Select { if hover.is_some() { ui.ctx().set_cursor_icon(CursorIcon::Crosshair); } }
         else if self.drag.is_some() { ui.ctx().set_cursor_icon(CursorIcon::Grabbing); }
-        else if hovered.is_some_and(|id| scene.tokens[&id].movable_by(me)) { ui.ctx().set_cursor_icon(CursorIcon::Grab); }
+        else if hovered.is_some_and(|id| self.reachable(&scene.tokens[&id])) { ui.ctx().set_cursor_icon(CursorIcon::Grab); }
     }
 
     /// 바탕이 깔린 이름표. 아래쪽 끝의 y를 돌려준다.

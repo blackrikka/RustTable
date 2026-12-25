@@ -4,7 +4,7 @@ use rt_core::{campaign::Campaign, table::AssetHash};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{collections::BTreeSet, path::Path, time::{SystemTime, UNIX_EPOCH}};
 
-const FORMAT: i64 = 1;
+const FORMAT: i64 = 2;
 /// 자동 스냅샷을 몇 개까지 남길지. 직접 만든 스냅샷은 지우지 않는다.
 const KEEP_AUTO: i64 = 24;
 pub const AUTO_LABEL: &str = "자동";
@@ -37,6 +37,8 @@ impl Store {
         let s = Store { db };
         match s.meta::<i64>("format")? {
             Some(f) if f > FORMAT => return Err("더 새로운 버전의 RustTable에서 저장한 캠페인입니다. 프로그램을 업데이트해 주세요.".into()),
+            // 옛 버전이 열어 새로 생긴 값을 지우지 않게 번호를 올려 둔다.
+            Some(f) if f < FORMAT => s.set_meta("format", FORMAT)?,
             Some(_) => {}
             None => s.set_meta("format", FORMAT)?,
         }

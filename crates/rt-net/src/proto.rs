@@ -3,9 +3,11 @@ use rt_core::{campaign::*, dice::Roll, sheet::{Sheet, Value}, table::*, tracker:
 use serde::{Deserialize, Serialize};
 
 /// 메시지 모양이 바뀌면 올린다. 다른 버전끼리는 접속을 거절한다.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 pub const DEFAULT_PORT: u16 = 7777;
 pub const MAX_ASSET: usize = 64 * 1024 * 1024;
+/// 플레이어가 올릴 수 있는 이미지 크기. 토큰 그림에만 쓴다.
+pub const MAX_PLAYER_ASSET: usize = 4 * 1024 * 1024;
 /// 맵 이미지 한 변의 최대 픽셀.
 pub const MAX_IMAGE_SIDE: u32 = 20_000;
 pub const MAX_CHAT: usize = 2000;
@@ -18,6 +20,9 @@ pub enum ClientMsg {
     WantAsset(AssetHash),
     // 채팅
     Say(String),
+    /// 이 시트의 캐릭터로 말하고 굴린다.
+    SayAs(ItemId, String),
+    RollAs { sheet: ItemId, label: String, expr: String, secret: bool },
     Roll { label: String, expr: String, secret: bool },
     Whisper { to: String, text: String },
     /// Lua 스크립트가 등록한 명령.
@@ -47,6 +52,10 @@ pub enum ClientMsg {
     PutSheet(Sheet),
     EditField { sheet: ItemId, section: u32, field: u32, value: Value },
     RemoveSheet(ItemId),
+    /// CoC 이성 판정. 성공과 실패에 따라 잃는 양을 굴려 시트에 반영한다.
+    Sanity { sheet: ItemId, bonus: i32, pass: String, fail: String, secret: bool },
+    /// 표시해 둔 기능을 모두 성장 판정하고 표시를 지운다.
+    Grow(ItemId),
     SetTracker(Tracker),
     // 핸드아웃과 소리
     PutHandout(Handout),
@@ -100,6 +109,8 @@ pub struct GmView {
     pub active: ItemId,
     pub tracks: Vec<Track>,
     pub scripts: Vec<Script>,
+    /// 지금 없는 사람까지 포함한 플레이어 이름.
+    pub roster: Vec<String>,
     pub snapshots: Vec<SnapshotInfo>,
 }
 
@@ -141,7 +152,11 @@ pub enum ServerMsg {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChatEntry {
+    /// 보낸 참가자.
     pub from: String,
+    /// 캐릭터로 말했으면 그 이름.
+    #[serde(default)]
+    pub speaker: String,
     pub gm: bool,
     pub body: ChatBody,
 }

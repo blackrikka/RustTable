@@ -10,18 +10,24 @@ pub struct Handout {
     pub title: String,
     pub text: String,
     pub image: Option<AssetHash>,
-    /// 플레이어에게 공개했는가.
+    /// 모두에게 공개했는가.
     pub shared: bool,
+    /// 따로 알려 준 플레이어 이름들. 전체 공개를 거둬도 이 사람들은 계속 안다.
+    #[serde(default)]
+    pub to: BTreeSet<String>,
     /// 플레이어 이름별 메모. 본인과 GM만 본다.
     pub notes: BTreeMap<String, String>,
 }
 
 impl Handout {
+    pub fn known_to(&self, name: &str) -> bool { self.shared || self.to.contains(name) }
+    /// 플레이어에게는 다른 누가 아는지 알려 주지 않는다.
     pub fn view_for(&self, p: &Player) -> Option<Handout> {
         if p.gm { return Some(self.clone()); }
         let mut h = self.clone();
         h.notes.retain(|n, _| *n == p.name);
-        self.shared.then_some(h)
+        h.to.retain(|n| *n == p.name);
+        self.known_to(&p.name).then_some(h)
     }
 }
 
@@ -43,6 +49,8 @@ pub struct Campaign {
     pub handouts: BTreeMap<ItemId, Handout>,
     pub tracks: Vec<Track>,
     pub scripts: Vec<Script>,
+    /// 이 캠페인에 들어온 적이 있는 플레이어 이름.
+    pub roster: BTreeSet<String>,
     /// 새 항목에 줄 번호. 종류를 가리지 않고 하나로 센다.
     pub next_id: ItemId,
 }
@@ -51,7 +59,7 @@ impl Default for Campaign {
     fn default() -> Self {
         Campaign {
             name: String::new(), scenes: BTreeMap::from([(1, Scene::named("첫 장면"))]), active: 1, sheets: BTreeMap::new(), tracker: Tracker::default(),
-            handouts: BTreeMap::new(), tracks: vec![], scripts: vec![], next_id: 2,
+            handouts: BTreeMap::new(), tracks: vec![], scripts: vec![], roster: BTreeSet::new(), next_id: 2,
         }
     }
 }

@@ -3,6 +3,7 @@
 mod assets;
 mod board;
 mod chat;
+mod coc_sheet;
 mod dice3d;
 mod docs;
 mod fog;

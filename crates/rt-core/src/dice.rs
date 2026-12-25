@@ -75,9 +75,77 @@ pub enum Outcome {
     Successes,
     /// 목표 달성 여부 (`total`은 굴린 합)
     Check(bool),
+    /// CoC 7판 판정 (`total`은 굴린 값)
+    Level(Grade),
+}
+
+/// CoC 7판의 성공 단계. 낮은 것부터 늘어놓았다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Grade { Fumble, Fail, Regular, Hard, Extreme, Critical }
+
+impl Grade {
+    pub fn of(roll: i64, target: i64) -> Grade {
+        // 성공률이 50 미만이면 96부터 대실패다.
+        let fumble = if target < 50 { 96 } else { 100 };
+        match roll {
+            1 => Grade::Critical,
+            r if r >= fumble => Grade::Fumble,
+            r if r <= target / 5 => Grade::Extreme,
+            r if r <= target / 2 => Grade::Hard,
+            r if r <= target => Grade::Regular,
+            _ => Grade::Fail,
+        }
+    }
+    pub fn success(self) -> bool { self >= Grade::Regular }
+    pub fn name(self) -> &'static str {
+        match self { Grade::Fumble => "대실패", Grade::Fail => "실패", Grade::Regular => "보통 성공", Grade::Hard => "어려운 성공", Grade::Extreme => "극단적 성공", Grade::Critical => "대성공" }
+    }
+}
+
+impl Outcome {
+    pub fn success(self, total: i64) -> bool {
+        match self { Outcome::Sum => true, Outcome::Successes => total > 0, Outcome::Check(ok) => ok, Outcome::Level(g) => g.success() }
+    }
+}
+
+/// `cc<=65`, `cc(1)<=65`(보너스 주사위), `cc(-1)<=65`(페널티 주사위).
+fn call(src: &str, rng: &mut impl Rng) -> Option<Result<Roll, String>> {
+    let s: String = src.chars().filter(|c| !c.is_whitespace()).map(|c| c.to_ascii_lowercase()).collect();
+    let (head, target) = s.strip_prefix("cc")?.split_once("<=")?;
+    Some((|| {
+        let bonus: i64 = match head { "" => 0, h => h.strip_prefix('(').and_then(|h| h.strip_suffix(')')).and_then(|h| h.parse().ok()).ok_or("보너스 주사위는 cc(1)<=65, 페널티 주사위는 cc(-1)<=65 처럼 적어 주세요")? };
+        if bonus.abs() > 5 { return Err("보너스와 페널티 주사위는 5개까지입니다".to_string()); }
+        let mut ev = Eval { rng, left: 0, detail: String::new(), dice: vec![] };
+        let target = parse(target)?;
+        // 목표에는 숫자 계산만 쓸 수 있다.
+        let target = ev.eval(&target).map_err(|e| if e.contains("주사위") { "CoC 판정의 목표에는 주사위를 쓸 수 없습니다".into() } else { e })?;
+        let unit = ev.rng.gen_range(0..10);
+        let all: Vec<i64> = (0..=bonus.abs()).map(|_| match ev.rng.gen_range(0..10) * 10 + unit { 0 => 100, n => n }).collect();
+        let total = if bonus < 0 { *all.iter().max().unwrap() } else { *all.iter().min().unwrap() };
+        let used = all.iter().position(|v| *v == total).unwrap();
+        let dice = all.iter().enumerate().map(|(i, v)| Die { sides: 100, value: *v as u32, kept: i == used }).collect();
+        let list: Vec<String> = all.iter().enumerate().map(|(i, v)| if i == used { v.to_string() } else { format!("~{v}~") }).collect();
+        let kind = match bonus { 0 => String::new(), b if b > 0 => format!(" 보너스 {b}"), b => format!(" 페널티 {}", -b) };
+        Ok(Roll { expr: src.trim().to_string(), detail: format!("[{}]{kind} ≤ {target} (어려움 {}, 극단 {})", list.join(", "), target / 2, target / 5), total, outcome: Outcome::Level(Grade::of(total, target)), dice })
+    })())
+}
+
+/// 이 식에서 나올 수 있는 가장 큰 값. 대실패한 이성 판정에 쓴다.
+pub fn highest(src: &str) -> Result<i64, String> {
+    fn max(e: &Expr) -> i64 {
+        match e {
+            Expr::Num(n) => *n,
+            Expr::Dice(d) => d.keep.map_or(d.count, |k| match k { Keep::High(n) | Keep::Low(n) => n.min(d.count) }) as i64 * d.sides as i64,
+            Expr::Neg(e) => -max(e),
+            Expr::Bin(op, a, b) => { let (a, b) = (max(a), max(b)); match op { '+' => a.saturating_add(b), '-' => a.saturating_sub(b), '*' => a.saturating_mul(b), _ => a.checked_div_euclid(b).unwrap_or(0) } }
+            Expr::Check(..) => 1,
+        }
+    }
+    parse(src).map(|e| max(&e))
 }
 
 pub fn roll(src: &str, rng: &mut impl Rng) -> Result<Roll, String> {
+    if let Some(r) = call(src, rng) { return r; }
     let expr = parse(src)?;
     let mut ev = Eval { rng, left: MAX_DICE, detail: String::new(), dice: vec![] };
     let (total, outcome) = match &expr {
@@ -408,5 +476,32 @@ mod tests {
         err(&"(".repeat(150));
         err(&"-".repeat(150));
         err("1d1000000*1000000000*1000000000*1000000000");
+    }
+
+    #[test]
+    fn coc_grades_and_bonus_dice() {
+        let g = Grade::of;
+        assert_eq!([g(1, 0), g(13, 65), g(14, 65), g(32, 65), g(33, 65), g(65, 65), g(66, 65), g(99, 65), g(100, 65)],
+            [Grade::Critical, Grade::Extreme, Grade::Hard, Grade::Hard, Grade::Regular, Grade::Regular, Grade::Fail, Grade::Fail, Grade::Fumble]);
+        assert_eq!([g(95, 49), g(96, 49), g(96, 50), g(100, 120)], [Grade::Fail, Grade::Fumble, Grade::Fail, Grade::Fumble]);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(3);
+        let mut sum = [0i64; 3];
+        for _ in 0..4000 {
+            for (i, e) in ["CC(-1) <= 40+20", "cc<=60", "cc(2)<=60"].iter().enumerate() {
+                let r = roll(e, &mut rng).unwrap();
+                assert!((1..=100).contains(&r.total) && r.dice.len() == [2, 1, 3][i]);
+                let kept: Vec<_> = r.dice.iter().filter(|d| d.kept).collect();
+                assert_eq!((kept.len(), kept[0].value as i64), (1, r.total));
+                let v = r.dice.iter().map(|d| d.value as i64);
+                assert_eq!(r.total, if i == 0 { v.max() } else { v.min() }.unwrap());
+                assert_eq!(r.outcome, Outcome::Level(Grade::of(r.total, 60)));
+                sum[i] += r.total;
+            }
+        }
+        // 평균: 페널티 약 67, 보통 50.5, 보너스 2개 약 25~26
+        let avg = sum.map(|s| s as f64 / 4000.0);
+        assert!((avg[0] - 67.0).abs() < 2.0 && (avg[1] - 50.5).abs() < 2.0 && (avg[2] - 26.0).abs() < 2.0, "{avg:?}");
+        for bad in ["cc", "cc<=", "cc(x)<=5", "cc(9)<=5", "cc<=1d6"] { assert!(roll(bad, &mut rng).is_err(), "{bad}"); }
+        assert_eq!((highest("1d6").unwrap(), highest("2d10+1").unwrap(), highest("0").unwrap(), highest("4d6kh3").unwrap()), (6, 21, 0, 18));
     }
 }

@@ -1,7 +1,7 @@
 //! 떠 있는 창: 캐릭터 시트, 시트 양식 편집, 핸드아웃.
-use crate::{assets::{Img, Purpose}, side::control_box, table::Table, theme::*};
+use crate::{assets::{Img, Purpose}, coc_sheet::{CocUi, Importing}, side::control_box, table::Table, theme::*};
 use eframe::egui::*;
-use rt_core::{campaign::Handout, sheet::{Field, Section, Sheet, Value}, table::{AssetHash, ItemId, Player}};
+use rt_core::{campaign::Handout, sheet::{Field, Section, Sheet, System, Value}, table::{AssetHash, ItemId, Player}};
 use rt_net::proto::ClientMsg;
 use std::{collections::{BTreeMap, BTreeSet, HashMap}, time::{Duration, Instant}};
 
@@ -13,8 +13,12 @@ pub struct Docs {
     /// GM이 고치고 있는 핸드아웃.
     draft: Option<Handout>,
     /// 양식을 고치고 있는 시트.
-    layout: Option<Sheet>,
-    typed: Option<(ItemId, Instant)>,
+    pub layout: Option<Sheet>,
+    /// 이름을 고치고 있는 핸드아웃.
+    rename: Option<(ItemId, String)>,
+    pub coc: HashMap<ItemId, CocUi>,
+    pub importing: Option<Importing>,
+    pub typed: Option<(ItemId, Instant)>,
     /// 입력 중에 도착해 나중에 적용할 시트.
     pub later: HashMap<ItemId, Sheet>,
     /// 방금 만든 시트가 도착하면 바로 연다.
@@ -26,6 +30,7 @@ impl Docs {
     pub fn typing_in(&self, id: ItemId) -> bool { self.typed.is_some_and(|(i, t)| i == id && t.elapsed() < Duration::from_millis(1200)) }
     pub fn is_open(&self, id: ItemId) -> bool { self.open_sheets.contains(&id) }
     pub fn open_sheet(&mut self, id: ItemId) { self.open_sheets.insert(id); }
+    pub fn close_sheet(&mut self, id: ItemId) { self.open_sheets.remove(&id); }
     pub fn toggle_sheet(&mut self, id: ItemId) { if !self.open_sheets.remove(&id) { self.open_sheets.insert(id); } }
     /// 열려 있는 핸드아웃에 필요한 그림들.
     pub fn images(&self) -> impl Iterator<Item = AssetHash> + '_ {
@@ -55,15 +60,27 @@ fn picture(ui: &mut Ui, img: Option<&Img>) {
 impl Table {
     pub fn docs_tab(&mut self, ui: &mut Ui, me: &Player) {
         if me.gm && ui.button("새 핸드아웃").clicked() {
-            self.docs.draft = Some(Handout { id: 0, title: "새 핸드아웃".into(), text: String::new(), image: None, shared: false, notes: Default::default() });
+            self.docs.draft = Some(Handout { id: 0, title: "새 핸드아웃".into(), text: String::new(), image: None, shared: false, to: Default::default(), notes: Default::default() });
         }
         if self.docs.handouts.is_empty() { ui.label(muted(if me.gm { "편지, 지도, 단서를 만들어 플레이어에게 보여 주세요." } else { "GM이 보여 준 자료가 여기에 모입니다." })); }
+        if me.gm && !self.docs.handouts.is_empty() { ui.label(muted("초록색 이름이 그 내용을 아는 사람입니다. 이름을 누르면 공개하거나 거둡니다.")); }
+        let mut put = vec![];
         for h in self.docs.handouts.values() {
-            ui.horizontal(|ui| {
-                if ui.add(SelectableLabel::new(self.docs.open_handouts.contains(&h.id), &h.title)).clicked() && !self.docs.open_handouts.remove(&h.id) { self.docs.open_handouts.insert(h.id); }
-                if me.gm { ui.label(muted(if h.shared { "공개함" } else { "나만 봄" })); }
+            Frame::none().fill(INK).stroke(Stroke::new(1.0_f32, EDGE)).inner_margin(8.0).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if ui.add(SelectableLabel::new(self.docs.open_handouts.contains(&h.id), RichText::new(&h.title).font(bold(14.5)))).clicked() && !self.docs.open_handouts.remove(&h.id) { self.docs.open_handouts.insert(h.id); }
+                if me.gm {
+                    let mut n = h.clone();
+                    if audience(ui, &mut n, &self.players, &self.gm.roster) { put.push(n); }
+                } else { ui.label(muted(if h.shared { "모두에게 공개된 자료" } else { "내게 따로 공개된 자료" })); }
             });
         }
+        for h in put { self.put_handout(h); }
+    }
+
+    fn put_handout(&mut self, h: Handout) {
+        self.docs.handouts.insert(h.id, h.clone());
+        self.send(ClientMsg::PutHandout(h));
     }
 
     pub fn show_docs(&mut self, ctx: &Context, me: &Player) {
@@ -73,19 +90,30 @@ impl Table {
             if let Some(x) = self.sheets.iter_mut().find(|x| x.id == id) { *x = s; }
         }
         if !self.docs.later.is_empty() { ctx.request_repaint_after(Duration::from_millis(300)); }
-        for id in self.docs.open_sheets.clone() { self.sheet_window(ctx, id); }
+        for id in self.docs.open_sheets.clone() { self.sheet_window(ctx, id, me); }
         for id in self.docs.open_handouts.clone() { self.handout_window(ctx, id, me); }
         self.handout_editor(ctx);
         self.layout_editor(ctx, me);
+        self.import_window(ctx);
     }
 
-    fn sheet_window(&mut self, ctx: &Context, id: ItemId) {
+    fn sheet_window(&mut self, ctx: &Context, id: ItemId, me: &Player) {
         let Some(i) = self.sheets.iter().position(|s| s.id == id) else { return };
+        if self.sheets[i].system == System::Coc7 { return self.coc_window(ctx, i, me); }
         let mut open = true;
         let mut msgs = vec![];
         let mut error = None;
         let s = &mut self.sheets[i];
-        Window::new(&s.name).id(Id::new(("sheet", id))).open(&mut open).default_size([390.0, 560.0]).default_pos([330.0, 90.0]).vscroll(true).show(ctx, |ui| {
+        Window::new(&s.name).id(Id::new(("sheet", id))).open(&mut open).default_size([390.0, 560.0]).default_pos([440.0, 90.0]).vscroll(true).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(muted("캐릭터 이름"));
+                if ui.add(TextEdit::singleline(&mut s.name).char_limit(40).desired_width(170.0)).changed() && !s.name.trim().is_empty() {
+                    self.docs.typed = Some((id, Instant::now()));
+                    msgs.push(ClientMsg::PutSheet(s.clone()));
+                }
+                let on = self.chat.speaker == Some(id);
+                if ui.add(Button::new("이 캐릭터로 말하기").selected(on)).clicked() { self.chat.speaker = (!on).then_some(id); }
+            });
             let values = s.clone();
             ui.horizontal(|ui| {
                 if ui.button("양식 고치기").clicked() { self.docs.layout = Some(values.clone()); }
@@ -119,7 +147,7 @@ impl Table {
                         }
                         if !f.roll.is_empty() && ui.button("굴림").on_hover_text(&f.roll).clicked() {
                             match values.fill(&f.roll) {
-                                Ok(expr) => msgs.push(ClientMsg::Roll { label: f.label.clone(), expr, secret: self.chat.secret }),
+                                Ok(expr) => msgs.push(ClientMsg::RollAs { sheet: id, label: f.label.clone(), expr, secret: self.chat.secret }),
                                 Err(e) => error = Some(e),
                             }
                         }
@@ -178,7 +206,7 @@ impl Table {
                             }));
                         }
                         apply(&mut sec.fields, act);
-                        if ui.button("칸 추가").clicked() { sec.fields.push(Field { label: "새 칸".into(), value: Value::Number(0), roll: String::new() }); }
+                        if ui.button("칸 추가").clicked() { sec.fields.push(Field::new("새 칸", Value::Number(0), "")); }
                         ui.add_space(8.0);
                     });
                 }
@@ -190,28 +218,45 @@ impl Table {
     }
 
     fn handout_window(&mut self, ctx: &Context, id: ItemId, me: &Player) {
-        let Some(h) = self.docs.handouts.get_mut(&id) else { return };
+        let Some(mut h) = self.docs.handouts.get(&id).cloned() else { return };
         let mut open = true;
         let mut msgs = vec![];
-        let mut edit = false;
-        Window::new(&h.title).id(Id::new(("handout", id))).open(&mut open).default_size([400.0, if h.image.is_some() { 560.0 } else { 260.0 }]).default_pos([420.0, 130.0]).vscroll(true).show(ctx, |ui| {
+        let (mut edit, mut put) = (false, false);
+        Window::new(&h.title).id(Id::new(("handout", id))).open(&mut open).default_size([400.0, if h.image.is_some() { 560.0 } else { 300.0 }]).default_pos([440.0, 130.0]).vscroll(true).show(ctx, |ui| {
+            if me.gm {
+                ui.horizontal(|ui| {
+                    ui.label(muted("이름"));
+                    let mut name = self.docs.rename.take().filter(|r| r.0 == id).map_or_else(|| h.title.clone(), |r| r.1);
+                    let r = ui.add(TextEdit::singleline(&mut name).char_limit(60).desired_width(f32::INFINITY));
+                    if r.has_focus() { self.docs.rename = Some((id, name)); }
+                    // 다 쓰고 나갈 때 한 번에 바꾼다. 비워 두면 원래 이름으로 돌아간다.
+                    else if r.lost_focus() && !name.trim().is_empty() && name != h.title { h.title = name.trim().into(); put = true; }
+                });
+            }
             if let Some(i) = h.image { picture(ui, self.assets.images.get(&i)); }
             if !h.text.is_empty() { ui.add(Label::new(RichText::new(&h.text).size(15.0)).wrap()); }
             ui.separator();
             if me.gm {
+                ui.label(muted("아는 사람 (초록색). 눌러서 공개하거나 거둡니다"));
+                put |= audience(ui, &mut h, &self.players, &self.gm.roster);
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if ui.button(if h.shared { "거두기" } else { "모두에게 보여 주기" }).clicked() { h.shared = !h.shared; msgs.push(ClientMsg::PutHandout(h.clone())); }
-                    if ui.button("고치기").clicked() { edit = true; }
+                    if ui.button("내용 고치기").clicked() { edit = true; }
                     if danger(ui, "삭제").clicked() { msgs.push(ClientMsg::RemoveHandout(id)); }
                 });
-                for (who, n) in h.notes.iter().filter(|(_, n)| !n.is_empty()) { ui.label(RichText::new(who).font(bold(13.0)).color(GREEN_TEXT)); ui.add(Label::new(n).wrap()); }
+                for (who, n) in h.notes.iter().filter(|(_, n)| !n.is_empty()) { ui.label(RichText::new(format!("{who}의 메모")).font(bold(13.0)).color(GREEN_TEXT)); ui.add(Label::new(n).wrap()); }
             } else {
+                ui.label(muted(if h.shared { "모두에게 공개된 자료입니다" } else { "내게 따로 공개된 자료입니다" }));
                 ui.label(muted("내 메모 (GM도 볼 수 있습니다)"));
                 let n = h.notes.entry(me.name.clone()).or_default();
-                if ui.add(TextEdit::multiline(n).desired_rows(3).desired_width(f32::INFINITY).char_limit(4000)).changed() { msgs.push(ClientMsg::Note { handout: id, text: n.clone() }); }
+                if ui.add(TextEdit::multiline(n).desired_rows(3).desired_width(f32::INFINITY).char_limit(4000)).changed() {
+                    msgs.push(ClientMsg::Note { handout: id, text: n.clone() });
+                    self.docs.handouts.insert(id, h.clone());
+                }
             }
         });
         if edit { self.docs.draft = Some(h.clone()); }
+        if put { self.put_handout(h); }
         if !open { self.docs.open_handouts.remove(&id); }
         for m in msgs { self.send(m); }
     }
@@ -219,21 +264,56 @@ impl Table {
     fn handout_editor(&mut self, ctx: &Context) {
         let Some(mut d) = self.docs.draft.take() else { return };
         let (mut open, mut close) = (true, false);
-        Window::new("핸드아웃 쓰기").open(&mut open).default_width(420.0).default_pos([420.0, 110.0]).show(ctx, |ui| {
-            ui.add(TextEdit::singleline(&mut d.title).font(bold(16.0)).char_limit(60).desired_width(f32::INFINITY));
+        Window::new("핸드아웃 쓰기").open(&mut open).default_width(420.0).default_pos([440.0, 110.0]).show(ctx, |ui| {
+            field(ui, "이름", &mut d.title, "예: 불탄 편지", false);
+            ui.label(muted("내용"));
             ui.add(TextEdit::multiline(&mut d.text).hint_text("플레이어에게 보여 줄 글").desired_rows(8).desired_width(f32::INFINITY).char_limit(20_000));
             if let Some(i) = d.image { picture(ui, self.assets.images.get(&i)); }
             ui.horizontal(|ui| {
                 if ui.button("그림 넣기").clicked() { self.assets.pick(ctx, Purpose::Handout); }
                 if d.image.is_some() && ui.button("그림 빼기").clicked() { d.image = None; }
             });
-            ui.horizontal(|ui| {
-                if ui.add(primary("보여 주기")).clicked() { d.shared = true; self.send(ClientMsg::PutHandout(d.clone())); close = true; }
-                if ui.add(Button::new("저장만 하기").min_size(vec2(0.0, 36.0))).clicked() { self.send(ClientMsg::PutHandout(d.clone())); close = true; }
-            });
+            ui.add_space(4.0);
+            ui.label(muted("누구에게 공개할까요? 아무도 고르지 않으면 GM만 봅니다."));
+            audience(ui, &mut d, &self.players, &self.gm.roster);
+            ui.add_space(4.0);
+            if ui.add(primary("저장")).clicked() {
+                if d.title.trim().is_empty() { self.toast("핸드아웃 이름을 적어 주세요".into()); }
+                else if d.title.chars().count() > 60 { self.toast("핸드아웃 이름은 60자까지 쓸 수 있습니다".into()); }
+                else { self.send(ClientMsg::PutHandout(d.clone())); close = true; }
+            }
         });
         if open && !close { self.docs.draft = Some(d); }
     }
+}
+
+/// 누가 아는지 보여 주고, 누르면 바꾼다. 바뀌었으면 참.
+fn audience(ui: &mut Ui, h: &mut Handout, players: &[Player], roster: &[String]) -> bool {
+    let here = |n: &str| players.iter().any(|p| !p.gm && p.name == n);
+    let names: BTreeSet<String> = roster.iter().cloned().chain(players.iter().filter(|p| !p.gm).map(|p| p.name.clone())).chain(h.to.iter().cloned()).collect();
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+        let chip = |ui: &mut Ui, s: &str, on: bool, away: bool| {
+            let ink = if on { GREEN_TEXT } else { MUTED };
+            let b = Button::new(RichText::new(s).font(bold(13.0)).color(if away { ink.gamma_multiply(0.75) } else { ink }));
+            ui.add(b.fill(if on { Color32::from_rgb(0x1d, 0x45, 0x3d) } else { PANEL }).stroke(Stroke::new(1.0_f32, if on { GREEN_TEXT } else { EDGE })))
+        };
+        if chip(ui, "전체 공개", h.shared, false).on_hover_text(if h.shared { "누르면 전체 공개를 거두고, 따로 고른 사람만 압니다" } else { "지금 없는 사람과 나중에 들어올 사람도 모두 봅니다" }).clicked() { h.shared = !h.shared; changed = true; }
+        for n in &names {
+            let on = h.known_to(n);
+            let away = !here(n);
+            let tip = format!("{}{}", if on { "알고 있음. 누르면 거둡니다" } else { "모름. 누르면 이 사람에게 공개합니다" }, if away { "\n지금은 방에 없습니다" } else { "" });
+            if chip(ui, &if away { format!("{n} (없음)") } else { n.clone() }, on, away).on_hover_text(tip).clicked() {
+                // 전체 공개 중에 한 사람만 빼면 나머지는 계속 알게 둔다.
+                if h.shared { h.shared = false; h.to = names.clone(); }
+                if on { h.to.remove(n); } else { h.to.insert(n.clone()); }
+                changed = true;
+            }
+        }
+        if names.is_empty() { ui.label(muted("플레이어가 들어오면 이름이 나옵니다")); }
+    });
+    changed
 }
 
 #[derive(Clone, Copy)]

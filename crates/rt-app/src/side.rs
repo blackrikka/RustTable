@@ -1,9 +1,9 @@
-//! 오른쪽 메뉴 타일과 서랍: 판, 전투, 시트, 자료, 소리, 관리.
-use crate::{assets::Purpose, sound::Cmd, table::Table, theme::*};
+//! 왼쪽 메뉴 타일과 서랍: 전투, 맵, 시트, 핸드아웃, 소리, 관리.
+use crate::{assets::Purpose, board::LAYERS, sound::Cmd, table::Table, theme::*};
 use eframe::egui::*;
-use rt_core::{campaign::Script, sheet::Sheet, table::{Control, GridKind, ItemId, Layer, Player, Scene, Token, TokenId, Weather}, tracker::{Condition, Entry, Tracker}};
+use rt_core::{campaign::Script, coc, sheet::{Sheet, System}, table::{Control, GridKind, ItemId, Layer, Player, Scene, Token, TokenId, Weather}, tracker::{Condition, Entry, Tracker}};
 use rt_net::proto::*;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, PartialEq, Default)]
 enum Tab { #[default] Board, Battle, Sheets, Docs, Sound, Manage }
@@ -11,10 +11,11 @@ enum Tab { #[default] Board, Battle, Sheets, Docs, Sound, Manage }
 #[derive(Default)]
 pub struct Side {
     tab: Tab,
-    /// 서랍을 접어 판을 넓게 쓰는가. 정하지 않았으면 GM만 펼친다.
-    open: Option<bool>,
-    /// 선택한 토큰의 편집본. GM은 한 명이므로 호스트의 응답으로 덮어쓰지 않는다.
+    /// 서랍을 펼쳤는가. 처음에는 맵이 넓게 보이도록 접어 둔다.
+    open: bool,
+    /// 선택한 토큰의 편집본. 고치는 동안에는 늦게 온 응답으로 덮어쓰지 않는다.
     edit: Option<Token>,
+    edited: Option<Instant>,
     scene_name: Option<(ItemId, String)>,
     label: String,
     script: Option<Script>,
@@ -26,11 +27,12 @@ impl Side {
     pub fn reset(&mut self) { (self.edit, self.scene_name) = (None, None); }
     pub fn token(&self, id: TokenId) -> Option<Token> { self.edit.clone().filter(|t| t.id == id) }
     pub fn set_token(&mut self, t: &Token) { if self.edit.as_ref().is_some_and(|e| e.id == t.id) { self.edit = Some(t.clone()); } }
-    pub fn load_script(&mut self, name: String, source: String) { self.script = Some(Script { name, source, enabled: true }); self.tab = Tab::Manage; }
+    pub fn load_script(&mut self, name: String, source: String) { self.script = Some(Script { name, source, enabled: true }); (self.tab, self.open) = (Tab::Manage, true); }
 }
 
-/// 다룰 수 있는 사람을 고르는 상자.
-pub fn control_box(ui: &mut Ui, id: &str, c: &mut Control, players: &[Player]) {
+/// 플레이어를 고르는 상자. 바뀌었으면 참.
+pub fn control_box(ui: &mut Ui, id: &str, c: &mut Control, players: &[Player]) -> bool {
+    let old = c.clone();
     let label = |c: &Control| match c {
         Control::GmOnly => "GM만".to_string(),
         Control::Anyone => "모두".to_string(),
@@ -43,6 +45,7 @@ pub fn control_box(ui: &mut Ui, id: &str, c: &mut Control, players: &[Player]) {
             ui.selectable_value(c, v, l);
         }
     });
+    *c != old
 }
 
 fn choose<T: PartialEq + Copy>(ui: &mut Ui, v: &mut T, list: &[(T, &str)]) {
@@ -61,12 +64,12 @@ fn ago(t: i64) -> String {
 }
 
 impl Table {
-    pub fn drawer_open(&self, me: &Player) -> bool { self.side.open.unwrap_or(me.gm) }
+    pub fn drawer_open(&self) -> bool { self.side.open }
 
-    /// 오른쪽 가장자리의 큰 메뉴 타일. 켜진 타일을 다시 누르면 서랍을 접는다.
+    /// 왼쪽 가장자리의 큰 메뉴 타일. 켜진 타일을 다시 누르면 서랍을 접는다.
     pub fn show_menu(&mut self, ui: &mut Ui, me: &Player) {
-        const MENU: [(Tab, &str, &str); 6] = [(Tab::Battle, "전투", "COMBAT"), (Tab::Board, "판", "MAP"), (Tab::Sheets, "시트", "DATA"), (Tab::Docs, "자료", "ARCHIVE"), (Tab::Sound, "소리", "SOUND"), (Tab::Manage, "관리", "SYSTEM")];
-        let open = self.drawer_open(me);
+        const MENU: [(Tab, &str, &str); 6] = [(Tab::Battle, "전투", "COMBAT"), (Tab::Board, "맵", "MAP"), (Tab::Sheets, "시트", "DATA"), (Tab::Docs, "핸드아웃", "HANDOUT"), (Tab::Sound, "소리", "SOUND"), (Tab::Manage, "관리", "SYSTEM")];
+        let open = self.drawer_open();
         let n = if me.gm { 6 } else { 5 };
         let h = ((ui.available_height() - 6.0 * (n - 1) as f32) / n as f32).clamp(48.0, 104.0);
         ui.spacing_mut().item_spacing.y = 6.0;
@@ -75,7 +78,7 @@ impl Table {
             let on = open && self.side.tab == *t;
             let r = menu_tile(ui, vec2(ui.available_width(), h), name, &format!("F{}  {en}", i + 1), on);
             if r.clicked() || ui.input(|x| x.key_pressed(KEYS[i])) {
-                self.side.open = Some(!on);
+                self.side.open = !on;
                 self.side.tab = *t;
             }
         }
@@ -83,7 +86,7 @@ impl Table {
 
     pub fn open_token(&mut self, id: TokenId) {
         self.board.selected = Some(id);
-        (self.side.open, self.side.tab) = (Some(true), Tab::Board);
+        (self.side.open, self.side.tab) = (true, Tab::Board);
     }
 
     pub fn fight(&mut self, id: TokenId) {
@@ -124,8 +127,9 @@ impl Table {
 
     fn board_tab(&mut self, ui: &mut Ui, me: &Player) {
         // 고른 것의 편집기는 목록이 길어도 바로 보이도록 위에 둔다.
-        if me.gm { self.token_editor(ui); self.light_editor(ui); }
-        section(ui, "토큰");
+        self.token_editor(ui, me);
+        if me.gm { self.light_editor(ui); }
+        section(ui, if me.gm { "토큰과 레이어" } else { "토큰" });
         if me.gm {
             ui.horizontal(|ui| {
                 if ui.button("새 토큰").clicked() {
@@ -139,21 +143,35 @@ impl Table {
             });
         }
         if self.scene.tokens.is_empty() { ui.label(muted("아직 토큰이 없습니다.")); }
-        for t in self.scene.tokens.values() {
-            if !me.gm && !self.board.visible(t.id) { continue; }
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-                ui.painter().circle_filled(r.center(), 5.0, Color32::from_rgb(t.color[0], t.color[1], t.color[2]));
-                let on = self.board.selected == Some(t.id);
-                if ui.add(SelectableLabel::new(on, &t.name)).clicked() {
-                    self.board.selected = Some(t.id);
-                    self.board.center = t.pos.into();
-                }
-                match t.layer { Layer::Gm => { ui.label(muted("숨김")); } Layer::Object => { ui.label(muted("사물")); } _ => {} }
-                if !me.gm && t.movable_by(me) { ui.label(muted("조작 가능")); }
-            });
+        if !me.gm {
+            for t in self.scene.tokens.values().filter(|t| t.layer == Layer::Token) {
+                if !self.board.visible(t.id) { continue; }
+                ui.horizontal(|ui| if token_row(ui, t, self.board.selected == Some(t.id)) { self.board.selected = Some(t.id); self.board.center = t.pos.into(); });
+            }
+            return;
         }
-        if me.gm { self.scene_tools(ui); }
+        ui.label(muted("새 토큰은 노란 레이어에 놓입니다. 판에서는 노란 레이어의 토큰만 잡힙니다."));
+        for (l, name, _, tip) in LAYERS {
+            let list: Vec<&Token> = self.scene.tokens.values().filter(|t| t.layer == l).collect();
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if tile(ui, vec2(150.0, 32.0), &format!("{name} 레이어 ({})", list.len()), "", self.board.layer == l).on_hover_text(tip).clicked() { self.board.use_layer(l); }
+                let mut show = !self.board.hidden.contains(&l);
+                if ui.checkbox(&mut show, "보기").on_hover_text("내 화면에서만 감춥니다").changed() { if show { self.board.hidden.remove(&l); } else { self.board.hidden.insert(l); } }
+            });
+            ui.label(muted(tip));
+            let mut moved = None;
+            for t in list {
+                ui.horizontal(|ui| {
+                    if token_row(ui, t, self.board.selected == Some(t.id)) { self.board.use_layer(l); self.board.selected = Some(t.id); self.board.center = t.pos.into(); }
+                    ui.menu_button("옮기기", |ui| for (to, name, ..) in LAYERS.iter().filter(|x| x.0 != l) {
+                        if ui.button(format!("{name} 레이어로")).clicked() { moved = Some(Token { layer: *to, ..t.clone() }); ui.close_menu(); }
+                    });
+                });
+            }
+            if let Some(t) = moved { self.side.set_token(&t); self.send(ClientMsg::PutToken(t)); }
+        }
+        self.scene_tools(ui);
     }
 
     fn scene_tools(&mut self, ui: &mut Ui) {
@@ -221,9 +239,11 @@ impl Table {
         if *g != before { let g = g.clone(); self.board.touch(); self.send(ClientMsg::SetGrid(g)); }
     }
 
-    fn token_editor(&mut self, ui: &mut Ui) {
-        let Some(cur) = self.board.selected.and_then(|id| self.scene.tokens.get(&id)) else { self.side.edit = None; return };
-        if self.side.edit.as_ref().map(|e| e.id) != Some(cur.id) { self.side.edit = Some(cur.clone()); }
+    fn token_editor(&mut self, ui: &mut Ui, me: &Player) {
+        let Some(cur) = self.board.selected.and_then(|id| self.scene.tokens.get(&id)).filter(|t| t.movable_by(me)) else { self.side.edit = None; return };
+        // 다른 사람도 고칠 수 있으므로, 내가 손을 떼면 호스트의 값으로 맞춘다.
+        let idle = !self.side.edited.is_some_and(|t| t.elapsed() < Duration::from_millis(1200));
+        if !self.side.edit.as_ref().is_some_and(|e| e.id == cur.id && (!idle || clean_name(&e.name).is_err())) { self.side.edit = Some(cur.clone()); }
         let mut t = self.side.edit.clone().unwrap();
         let before = t.clone();
         section(ui, "선택한 토큰");
@@ -234,13 +254,13 @@ impl Table {
                 ui.add(DragValue::new(&mut t.cells).range(0.25..=20.0).speed(0.05).max_decimals(2).suffix("칸"));
                 ui.label(muted("색"));
                 ui.color_edit_button_srgb(&mut t.color);
+                if ui.button("이미지").clicked() { self.assets.pick(ui.ctx(), Purpose::TokenImage(t.id)); }
             });
-            ui.horizontal(|ui| {
-                ui.label(muted("층"));
-                choose(ui, &mut t.layer, &[(Layer::Object, "사물"), (Layer::Token, "토큰"), (Layer::Gm, "GM만 보임")]);
-            });
-            ui.label(muted("움직일 수 있는 사람"));
-            control_box(ui, "token_control", &mut t.control, &self.players);
+            if me.gm {
+                ui.horizontal(|ui| { ui.label(muted("레이어")); choose(ui, &mut t.layer, &LAYERS.map(|l| (l.0, l.1))); });
+                ui.label(muted("이 토큰의 눈으로 볼 사람")).on_hover_text("시야를 가리는 맵에서 이 사람의 화면이 토큰의 시야만큼 열립니다. 방향키로 옮기는 내 토큰도 됩니다.");
+                control_box(ui, "token_control", &mut t.control, &self.players);
+            }
             ui.horizontal(|ui| {
                 ui.checkbox(&mut t.sees, "시야");
                 ui.label(muted("암시야"));
@@ -248,18 +268,22 @@ impl Table {
                 ui.label(muted("빛"));
                 ui.add(DragValue::new(&mut t.light).range(0.0..=200.0).speed(0.1).max_decimals(1).suffix("칸"));
             });
-            ui.horizontal(|ui| {
-                if ui.button("이미지").clicked() { self.assets.pick(ui.ctx(), Purpose::TokenImage(t.id)); }
-                if ui.button("전투에 넣기").clicked() {
-                    self.fight(t.id);
-                    self.side.tab = Tab::Battle;
-                }
-                if danger(ui, "삭제").clicked() { self.send(ClientMsg::RemoveToken(t.id)); }
-            });
+            if me.gm {
+                ui.horizontal(|ui| {
+                    if ui.button("전투에 넣기").clicked() {
+                        self.fight(t.id);
+                        self.side.tab = Tab::Battle;
+                    }
+                    if danger(ui, "삭제").clicked() { self.send(ClientMsg::RemoveToken(t.id)); }
+                });
+            }
         });
         if t != before {
+            self.side.edited = Some(Instant::now());
             // 이름을 지우고 새로 쓰는 중에는 보내지 않는다.
             if clean_name(&t.name).is_ok() { self.send(ClientMsg::PutToken(t.clone())); }
+            // 옮긴 레이어를 따라가야 계속 고칠 수 있다.
+            if t.layer != before.layer { self.board.use_layer(t.layer); self.board.selected = Some(t.id); }
             self.side.edit = Some(t);
         }
     }
@@ -348,20 +372,25 @@ impl Table {
     }
 
     fn sheets_tab(&mut self, ui: &mut Ui, me: &Player) {
+        let mut new = None;
+        if ui.add(primary("CoC 7판 탐사자 만들기")).clicked() { new = Some(coc::template()); }
         ui.horizontal(|ui| {
-            ui.menu_button("새 시트", |ui| for t in Sheet::templates() {
-                if ui.button(&t.name).clicked() {
-                    self.docs.expect_new = true;
-                    self.send(ClientMsg::PutSheet(Sheet { name: if me.gm { "새 캐릭터".into() } else { me.name.clone() }, ..t }));
-                    ui.close_menu();
-                }
+            if ui.button("JSON 가져오기").on_hover_text("구글 시트에서 가져오는 방법도 여기에 있습니다").clicked() { self.docs.importing.get_or_insert_with(Default::default); }
+            ui.menu_button("다른 양식", |ui| for t in Sheet::templates().into_iter().filter(|t| t.system == System::Free) {
+                if ui.button(&t.name).clicked() { new = Some(t); ui.close_menu(); }
             });
-            if ui.button("JSON 가져오기").clicked() { self.assets.pick(ui.ctx(), Purpose::Sheet); }
         });
-        if self.sheets.is_empty() { ui.label(muted("양식을 골라 캐릭터 시트를 만드세요.")); }
+        if let Some(t) = new {
+            self.docs.expect_new = true;
+            self.send(ClientMsg::PutSheet(Sheet { name: if me.gm { "새 캐릭터".into() } else { me.name.clone() }, ..t }));
+        }
+        section(ui, "캐릭터");
+        if self.sheets.is_empty() { ui.label(muted("아직 캐릭터가 없습니다.")); }
         for s in &self.sheets {
             ui.horizontal(|ui| {
                 if ui.add(SelectableLabel::new(self.docs.is_open(s.id), &s.name)).clicked() { self.docs.toggle_sheet(s.id); }
+                let on = self.chat.speaker == Some(s.id);
+                if ui.add(Button::new("말하기").small().selected(on)).on_hover_text("채팅과 굴림을 이 캐릭터의 이름으로 보냅니다").clicked() { self.chat.speaker = (!on).then_some(s.id); }
                 if let (Control::Player(n), true) = (&s.control, me.gm) { ui.label(muted(n)); }
             });
         }
@@ -467,6 +496,13 @@ impl Table {
         });
         if open { self.side.script = Some(s); }
     }
+}
+
+/// 색 점이 붙은 토큰 이름. 눌렀으면 참.
+fn token_row(ui: &mut Ui, t: &Token, on: bool) -> bool {
+    let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+    ui.painter().circle_filled(r.center(), 5.0, Color32::from_rgb(t.color[0], t.color[1], t.color[2]));
+    ui.add(SelectableLabel::new(on, &t.name)).clicked()
 }
 
 fn conditions(c: &[Condition]) -> String {
