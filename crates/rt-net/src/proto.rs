@@ -1,9 +1,10 @@
 //! 호스트와 클라이언트가 주고받는 메시지.
-use rt_core::{campaign::*, dice::Roll, sheet::{Sheet, Value}, table::*, tracker::Tracker};
+use rt_core::{campaign::*, dice::Roll, draw::Drawing, prop::*, sheet::{Sheet, Value}, table::*, tracker::Tracker};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// 메시지 모양이 바뀌면 올린다. 다른 버전끼리는 접속을 거절한다.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 pub const DEFAULT_PORT: u16 = 7777;
 pub const MAX_ASSET: usize = 64 * 1024 * 1024;
 /// 플레이어가 올릴 수 있는 이미지 크기. 토큰 그림에만 쓴다.
@@ -32,22 +33,43 @@ pub enum ClientMsg {
     /// `id`가 0이면 새로 만든다. 새 항목의 번호는 호스트가 정한다.
     PutToken(Token),
     RemoveToken(TokenId),
-    SetMap(Option<MapImage>),
-    SetGrid(Grid),
-    SetEnv(Env),
+    /// 맵 설정과 분위기를 통째로 바꾼다.
+    Setup(Box<Setup>),
     PutWall(ItemId, Wall),
     RemoveWall(ItemId),
     PutLight(ItemId, Light),
     RemoveLight(ItemId),
-    Draw { color: [u8; 3], shape: Shape },
-    /// `None`이면 전부 지운다 (GM만).
-    Erase(Option<ItemId>),
+    /// `id`가 0이면 새 그림. 플레이어의 그림은 늘 토큰 레이어에 놓인다.
+    Draw(ItemId, Drawing),
+    /// 지우개로 문지른 자리. 고른 레이어의 그림만 지운다.
+    Rub { layer: Layer, path: Vec<Pt>, radius: f32, strength: f32 },
+    Erase(ItemId),
+    /// 레이어의 그림을 모두 지운다 (GM만).
+    EraseAll(Layer),
     MapPing(Pt),
-    // 장면
-    AddScene(Box<Scene>),
-    ShowScene(ItemId),
-    RenameScene(ItemId, String),
-    RemoveScene(ItemId),
+    // 물건
+    /// 덱의 카드와 이미 있는 물건의 자리는 바꾸지 않는다.
+    PutProp(Prop),
+    MoveProp { id: ItemId, pos: Pt, done: bool },
+    ActProp(ItemId, PropAct),
+    RemoveProp(ItemId),
+    /// 모두의 화면에 잠깐 크게 띄운다.
+    CutIn(AssetHash),
+    // 페이지
+    /// 만든 GM만 새 페이지로 옮겨 간다.
+    AddPage(Box<Scene>),
+    CopyPage(ItemId),
+    RenamePage(ItemId, String),
+    RemovePage(ItemId),
+    /// 나만 이 페이지를 본다.
+    LookPage(ItemId),
+    /// 모두 이 페이지로 모은다.
+    AllPage(ItemId),
+    /// 한 사람만 보낸다. `None`이면 다시 모두와 같은 페이지를 본다.
+    SendPage(String, Option<ItemId>),
+    // 라이브러리
+    PutPicture(Picture),
+    RemovePicture(ItemId),
     // 시트와 전투
     PutSheet(Sheet),
     EditField { sheet: ItemId, section: u32, field: u32, value: Value },
@@ -63,29 +85,24 @@ pub enum ClientMsg {
     Note { handout: ItemId, text: String },
     AddTrack(Track),
     RemoveTrack(AssetHash),
-    Music(MusicCmd),
-    PlayEffect(AssetHash),
+    /// 이름, 음량, 반복을 바꾼다.
+    SetTrack(Track),
+    Sound(AssetHash, SoundCmd),
     // 스크립트와 저장
     PutScript(Script),
     RemoveScript(String),
     Snapshot(String),
     Restore(i64),
+    Undo,
+    Redo,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub enum MusicCmd { Play(AssetHash), Pause, Resume, Stop, Next, RepeatOne(bool) }
+pub enum SoundCmd { Play, Stop, Pause, Resume, /** 이 자리(초)로 옮긴다 */ Seek(f32) }
 
-/// 지금 흐르는 음악. `at`은 이 메시지를 보낸 순간의 재생 위치(초).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Playing { pub asset: AssetHash, pub at: f32, pub paused: bool, pub repeat_one: bool }
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Env { pub fog: bool, pub daylight: bool, pub weather: Weather }
-
-impl Env {
-    pub fn of(s: &Scene) -> Env { Env { fog: s.fog, daylight: s.daylight, weather: s.weather } }
-    pub fn apply(self, s: &mut Scene) { (s.fog, s.daylight, s.weather) = (self.fog, self.daylight, self.weather) }
-}
+/// 지금 나는 소리. 음악은 하나, 효과음은 여럿일 수 있다. `at`은 이 메시지를 보낸 순간의 재생 위치(초).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Playing { pub asset: AssetHash, pub name: String, pub effect: bool, pub secs: f32, pub at: f32, pub paused: bool, pub repeat: bool, pub volume: f32 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotInfo { pub id: i64, /** 유닉스 시각(초) */ pub time: i64, pub label: String }
@@ -93,20 +110,37 @@ pub struct SnapshotInfo { pub id: i64, /** 유닉스 시각(초) */ pub time: i6
 /// 접속할 때와 롤백할 때 받는 전체 상태. 받는 사람이 볼 수 있는 것만 들어 있다.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct View {
+    pub page: ItemId,
     pub scene: Scene,
+    pub props: Vec<Prop>,
     pub sheets: Vec<Sheet>,
     pub tracker: Tracker,
     pub handouts: Vec<Handout>,
-    pub playing: Option<Playing>,
+    pub playing: Vec<Playing>,
     pub log: Vec<ChatEntry>,
     pub gm: Option<GmView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Page { pub id: ItemId, pub name: String, pub image: Option<AssetHash> }
+
+/// 빛과 날씨.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Env { pub fog: bool, pub daylight: bool, pub weather: Weather }
+
+impl Env {
+    pub fn of(s: &Scene) -> Env { Env { fog: s.fog, daylight: s.daylight, weather: s.weather } }
+    pub fn apply(self, s: &mut Scene) { (s.fog, s.daylight, s.weather) = (self.fog, self.daylight, self.weather) }
 }
 
 /// GM에게만 보내는 부분.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GmView {
-    pub scenes: Vec<(ItemId, String)>,
+    pub pages: Vec<Page>,
     pub active: ItemId,
+    /// 사람마다 보고 있는 페이지. 지금 없는 플레이어도 들어 있다.
+    pub places: BTreeMap<String, ItemId>,
+    pub library: Vec<Picture>,
     pub tracks: Vec<Track>,
     pub scripts: Vec<Script>,
     /// 지금 없는 사람까지 포함한 플레이어 이름.
@@ -127,15 +161,15 @@ pub enum ServerMsg {
     TokenMoved { id: TokenId, pos: Pt },
     TokenSet(Token),
     TokenRemoved(TokenId),
-    Map(Option<MapImage>),
-    Grid(Grid),
-    Env(Env),
+    Setup(Box<Setup>),
     Wall(ItemId, Option<Wall>),
     Light(ItemId, Option<Light>),
     Drawing(ItemId, Option<Drawing>),
-    DrawingsCleared,
+    Prop(ItemId, Option<Prop>),
+    CutIn(AssetHash),
     MapPing { by: String, pos: Pt },
-    Scene(Box<Scene>),
+    /// 다른 페이지로 옮겨 갔다.
+    Page { id: ItemId, scene: Box<Scene>, props: Vec<Prop> },
     View(Box<View>),
     Gm(GmView),
     Sheet(Sheet),
@@ -144,8 +178,9 @@ pub enum ServerMsg {
     /// `popup`이면 화면에 바로 띄운다.
     Handout { handout: Handout, popup: bool },
     HandoutRemoved(ItemId),
-    Music(Option<Playing>),
-    Effect(AssetHash),
+    Sound(Vec<Playing>),
+    /// 되돌리고 다시 할 수 있는 일들. 마지막이 바로 다음 차례다.
+    History { undo: Vec<String>, redo: Vec<String> },
     /// 곧 쓸 소리를 미리 받아 두게 한다.
     Preload(Vec<AssetHash>),
 }

@@ -1,7 +1,7 @@
 //! 파일과 에셋. 읽기, 압축, 디코딩, 디스크 캐시는 모두 별도 스레드에서 해서 화면을 멈추지 않는다.
 use eframe::egui::{self, *};
 use image::{imageops::FilterType, DynamicImage, ImageReader};
-use rt_core::{table::{AssetHash, Scene, TokenId}, vtt};
+use rt_core::{prop::Shelf, table::{AssetHash, Scene, TokenId}, vtt};
 use rt_net::proto::{MAX_ASSET, MAX_IMAGE_SIDE};
 use std::{collections::HashMap, io::Cursor, path::{Path, PathBuf}, sync::{mpsc, Arc}};
 
@@ -21,10 +21,12 @@ pub enum Img {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Purpose {
     Map,
+    /// 라이브러리에 올린다. 여러 장을 한 번에 고를 수 있다.
+    Library(Shelf),
     NewToken([f32; 2]),
     TokenImage(TokenId),
     Handout,
-    Audio { effect: bool },
+    Audio { effect: Option<bool> },
     Vtt,
     Sheet,
     Script,
@@ -50,6 +52,8 @@ pub enum Data {
 
 enum Done {
     Texture(AssetHash, Result<ColorImage, String>),
+    Thumb(AssetHash, Option<ColorImage>),
+    Wave(AssetHash, Vec<f32>),
     /// 캐시를 찾아본 결과. 없으면 호스트에 요청해야 한다.
     Cached(AssetHash, Option<Vec<u8>>),
     Picked(Result<(Picked, Option<(AssetHash, ColorImage)>), String>),
@@ -60,6 +64,10 @@ pub enum Out { Picked(Picked), Error(String), Request(AssetHash), Bytes(AssetHas
 
 pub struct Assets {
     pub images: HashMap<AssetHash, Img>,
+    /// 라이브러리에서 보는 작은 그림.
+    pub thumbs: HashMap<AssetHash, Img>,
+    /// 음원의 파형. 구하는 중이면 비어 있다.
+    pub waves: HashMap<AssetHash, Vec<f32>>,
     /// 읽고 있는 파일 수.
     pub busy: usize,
     cache: Option<PathBuf>,
@@ -72,7 +80,7 @@ impl Default for Assets {
         let (tx, rx) = mpsc::channel();
         let cache = cache_dir();
         if let Some(c) = cache.clone() { std::thread::spawn(move || prune(&c)); }
-        Assets { images: HashMap::new(), busy: 0, cache, tx, rx }
+        Assets { images: HashMap::new(), thumbs: HashMap::new(), waves: HashMap::new(), busy: 0, cache, tx, rx }
     }
 }
 
@@ -108,6 +116,22 @@ impl Assets {
         self.spawn(ctx, move || Done::Texture(h, decode(&bytes).map(|i| to_color(i, side))));
     }
 
+    /// 보이는 것만 불러오므로 자료가 많아도 메모리를 적게 쓴다.
+    pub fn thumb(&mut self, ctx: &egui::Context, h: AssetHash) -> &Img {
+        if !self.thumbs.contains_key(&h) { self.thumbs.insert(h, Img::Loading(0.0)); self.want(ctx, h); }
+        &self.thumbs[&h]
+    }
+    pub fn decode_thumb(&self, ctx: &egui::Context, h: AssetHash, bytes: Vec<u8>) {
+        self.spawn(ctx, move || Done::Thumb(h, decode(&bytes).ok().map(small)));
+    }
+    pub fn wave(&mut self, ctx: &egui::Context, h: AssetHash, bytes: Option<Arc<Vec<u8>>>) -> &[f32] {
+        if let (Some(b), false) = (bytes, self.waves.contains_key(&h)) {
+            self.waves.insert(h, vec![]);
+            self.spawn(ctx, move || Done::Wave(h, crate::sound::peaks(b, 240)));
+        }
+        self.waves.get(&h).map_or(&[], |v| v)
+    }
+
     pub fn pick(&mut self, ctx: &egui::Context, purpose: Purpose) {
         let (title, ext): (&str, &[&str]) = match purpose {
             Purpose::Map => ("맵 이미지 고르기", &IMAGES),
@@ -129,8 +153,8 @@ impl Assets {
             for p in picked.unwrap_or_default() {
                 let _ = tx.send(Done::Picked(read(p, purpose, side)));
                 ctx.request_repaint();
-                // 여러 개를 받는 것은 소리뿐이다.
-                if !matches!(purpose, Purpose::Audio { .. }) { break; }
+                // 여러 개를 받는 것은 소리와 라이브러리뿐이다.
+                if !matches!(purpose, Purpose::Audio { .. } | Purpose::Library(_)) { break; }
             }
         });
     }
@@ -163,13 +187,24 @@ impl Assets {
             match d {
                 Done::Texture(h, Ok(img)) => self.insert(ctx, h, img),
                 Done::Texture(h, Err(_)) => { self.images.insert(h, Img::Failed); }
+                Done::Thumb(h, i) => {
+                    let i = i.map_or(Img::Failed, |i| Img::Ready(ctx.load_texture("thumb", i, TextureOptions::LINEAR)));
+                    self.thumbs.insert(h, i);
+                }
+                Done::Wave(h, v) => { self.waves.insert(h, v); }
                 Done::Cached(h, Some(b)) => out.push(Out::Bytes(h, b)),
                 Done::Cached(h, None) => out.push(Out::Request(h)),
                 Done::Note(s) => out.push(Out::Error(s)),
                 Done::Picked(r) => {
                     self.busy = self.busy.saturating_sub(1);
                     match r {
-                        Ok((p, img)) => { if let Some((h, i)) = img { self.insert(ctx, h, i); } out.push(Out::Picked(p)); }
+                        Ok((p, img)) => {
+                            match img {
+                                // 라이브러리에 올린 그림은 아직 판에 쓰지 않으므로 작은 것만 남긴다.
+                                Some((h, i)) if matches!(p.purpose, Purpose::Library(_)) => { let t = ctx.load_texture("thumb", i, TextureOptions::LINEAR); self.thumbs.insert(h, Img::Ready(t)); }
+                                Some((h, i)) => self.insert(ctx, h, i),
+                                None => {}
+                            } out.push(Out::Picked(p)); }
                         Err(e) => out.push(Out::Error(e)),
                     }
                 }
@@ -230,6 +265,9 @@ fn decode(bytes: &[u8]) -> Result<DynamicImage, String> {
     })
 }
 
+const THUMB: u32 = 200;
+fn small(img: DynamicImage) -> ColorImage { to_color(if img.width().max(img.height()) > THUMB { img.thumbnail(THUMB, THUMB) } else { img }, THUMB) }
+
 fn to_color(img: DynamicImage, side: u32) -> ColorImage {
     let img = if img.width() > side || img.height() > side { img.resize(side, side, FilterType::Triangle) } else { img };
     let img = img.into_rgba8();
@@ -272,10 +310,12 @@ fn read(path: PathBuf, purpose: Purpose, side: u32) -> Result<Read, String> {
         }
         let bytes = compress(bytes, &img);
         if bytes.len() > MAX_ASSET { return Err(fail("압축해도 이미지가 너무 큽니다".into())); }
-        shown = Some((rt_net::hash_asset(&bytes), to_color(img, side)));
+        shown = Some((rt_net::hash_asset(&bytes), if matches!(purpose, Purpose::Library(_)) { small(img) } else { to_color(img, side) }));
         Ok((Arc::new(bytes), size))
     };
     let data = match purpose {
+        // 캐릭터는 토큰으로 쓰므로 줄여서 올린다.
+        Purpose::Library(s) => { let (bytes, size) = image(bytes, s == Shelf::Character)?; Data::Image { bytes, size } }
         Purpose::Map | Purpose::Handout => { let (bytes, size) = image(bytes, false)?; Data::Image { bytes, size } }
         Purpose::NewToken(_) | Purpose::TokenImage(_) => { let (bytes, size) = image(bytes, true)?; Data::Image { bytes, size } }
         Purpose::Vtt => {

@@ -14,6 +14,18 @@ pub const RED_TEXT: Color32 = Color32::from_rgb(0xf5, 0x8a, 0x70);
 pub const GREEN_TEXT: Color32 = Color32::from_rgb(0x8f, 0xd0, 0xc4);
 pub const VIOLET_TEXT: Color32 = Color32::from_rgb(0xc3, 0xae, 0xe6);
 
+static GLASS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(80);
+
+/// 판 위에 뜨는 것들의 진하기(0.3~1). 낮출수록 맵이 많이 비친다.
+pub fn set_glass(ctx: &egui::Context, v: f32) {
+    let n = (v.clamp(0.3, 1.0) * 100.0) as u32;
+    if GLASS.swap(n, std::sync::atomic::Ordering::Relaxed) == n && ctx.style().visuals.window_fill != PANEL { return; }
+    // 글을 읽는 창은 조금 더 진하게 둔다.
+    let fill = PANEL.gamma_multiply(0.5 + 0.49 * n as f32 / 100.0);
+    ctx.style_mut_of(Theme::Dark, |s| s.visuals.window_fill = fill);
+}
+pub fn glass(c: Color32) -> Color32 { c.gamma_multiply(GLASS.load(std::sync::atomic::Ordering::Relaxed) as f32 / 100.0) }
+
 pub fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("bold".into()))
 }
@@ -150,10 +162,10 @@ fn draw_tile(ui: &mut Ui, size: Vec2, name: &str, caption: &str, on: bool, big: 
     let (fill, ink, sub) = match (on, live && (resp.hovered() || resp.has_focus())) {
         (true, false) => (AMBER, INK, INK.gamma_multiply(0.75)),
         (true, true) => (Color32::from_rgb(0xff, 0xca, 0x4d), INK, INK.gamma_multiply(0.75)),
-        (false, true) => (EDGE, TEXT, AMBER),
-        (false, false) => (RAISED, if live { TEXT } else { MUTED.gamma_multiply(0.6) }, MUTED.gamma_multiply(if live { 0.85 } else { 0.5 })),
+        (false, true) => (EDGE.gamma_multiply(0.95), TEXT, AMBER),
+        (false, false) => (glass(RAISED), if live { TEXT } else { MUTED.gamma_multiply(0.6) }, MUTED.gamma_multiply(if live { 0.85 } else { 0.5 })),
     };
-    cut_plate(p, r, if big { 18.0 } else { 9.0 }, fill, if on { AMBER } else { EDGE });
+    cut_plate(p, r, if big { 18.0 } else { 9.0 }, fill, if on { AMBER } else { glass(EDGE) });
     if !on { p.rect_filled(Rect::from_min_size(r.min, vec2(3.0, r.height())), 0.0, if live { AMBER } else { EDGE }); }
     if big {
         p.text(r.left_top() + vec2(16.0, 13.0), Align2::LEFT_TOP, name, bold(24.0), ink);
@@ -172,7 +184,7 @@ pub fn cell(ui: &mut Ui, name: &str, value: &str) {
     let n = ui.painter().layout_no_wrap(name.into(), FontId::proportional(12.0), MUTED);
     let v = ui.painter().layout_no_wrap(value.into(), bold(14.0), TEXT);
     let (r, _) = ui.allocate_exact_size(vec2(n.size().x + v.size().x + 26.0, 30.0), Sense::hover());
-    ui.painter().rect(r, 0.0, PANEL, Stroke::new(1.0_f32, EDGE));
+    ui.painter().rect_filled(r, 2.0, glass(INK));
     let at = |g: &Galley, x: f32| pos2(x, r.center().y - g.size().y / 2.0);
     let next = r.min.x + 17.0 + n.size().x;
     ui.painter().galley(at(&n, r.min.x + 9.0), n, MUTED);
@@ -196,3 +208,119 @@ pub fn modal(ctx: &egui::Context, id: &str, add: impl FnOnce(&mut Ui)) {
 
 /// 되돌릴 수 없는 일을 하는 버튼.
 pub fn danger(ui: &mut Ui, s: &str) -> Response { ui.button(RichText::new(s).color(RED_TEXT)) }
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Icon { Play, Stop, Loop, Dots, Close, Image, ImagePlus, MarkerPlus, DicePlus, Cards, Clock, Undo, Redo, Speaker, Lock, Plus }
+
+/// 선으로 그린 아이콘. `r`에 꽉 차게 그린다.
+pub fn icon(p: &Painter, r: Rect, i: Icon, c: Color32) {
+    let r = Rect::from_center_size(r.center(), Vec2::splat(r.size().min_elem()));
+    let at = |x: f32, y: f32| r.min + vec2(x, y) * r.width();
+    let w = (r.width() * 0.09).max(1.4);
+    let s = Stroke::new(w, c);
+    let line = |v: &[(f32, f32)]| { p.add(Shape::line(v.iter().map(|q| at(q.0, q.1)).collect(), s)); };
+    let fill = |v: &[(f32, f32)]| { p.add(Shape::convex_polygon(v.iter().map(|q| at(q.0, q.1)).collect(), c, Stroke::NONE)); };
+    let arc = |x: f32, y: f32, k: f32, a: f32, b: f32| (0..=20).map(|n| { let t = (a + (b - a) * n as f32 / 20.0).to_radians(); (x + k * t.cos(), y + k * t.sin()) }).collect::<Vec<_>>();
+    let plus = || { line(&[(0.82, 0.62), (0.82, 0.98)]); line(&[(0.64, 0.8), (1.0, 0.8)]); };
+    match i {
+        Icon::Play => fill(&[(0.24, 0.12), (0.88, 0.5), (0.24, 0.88)]),
+        Icon::Stop => fill(&[(0.18, 0.18), (0.82, 0.18), (0.82, 0.82), (0.18, 0.82)]),
+        Icon::Loop => {
+            line(&arc(0.5, 0.5, 0.36, -160.0, -20.0));
+            line(&arc(0.5, 0.5, 0.36, 20.0, 160.0));
+            fill(&[(0.98, 0.2), (0.86, 0.52), (0.64, 0.32)]);
+            fill(&[(0.02, 0.8), (0.14, 0.48), (0.36, 0.68)]);
+        }
+        Icon::Dots => for y in [0.16, 0.5, 0.84] { p.circle_filled(at(0.5, y), r.width() * 0.1, c); },
+        Icon::Close => { line(&[(0.18, 0.18), (0.82, 0.82)]); line(&[(0.82, 0.18), (0.18, 0.82)]); }
+        Icon::Image | Icon::ImagePlus => {
+            let k = if i == Icon::Image { 0.0 } else { 0.1 };
+            line(&[(0.06, 0.14), (0.94 - k, 0.14), (0.94 - k, 0.84 - k), (0.06, 0.84 - k), (0.06, 0.1)]);
+            line(&[(0.1, 0.78 - k), (0.36, 0.48), (0.54, 0.68 - k), (0.68, 0.52), (0.9 - k, 0.74 - k)]);
+            p.circle_filled(at(0.68, 0.32), r.width() * 0.07, c);
+            if k > 0.0 { plus(); }
+        }
+        Icon::MarkerPlus => {
+            let mut v = arc(0.42, 0.36, 0.28, 150.0, 390.0);
+            v.push((0.42, 0.94));
+            v.push(v[0]);
+            line(&v);
+            p.circle_filled(at(0.42, 0.36), r.width() * 0.09, c);
+            plus();
+        }
+        Icon::DicePlus => {
+            line(&[(0.1, 0.1), (0.8, 0.1), (0.8, 0.5)]);
+            line(&[(0.52, 0.8), (0.1, 0.8), (0.1, 0.06)]);
+            for (x, y) in [(0.28, 0.28), (0.62, 0.28), (0.45, 0.45), (0.28, 0.62)] { p.circle_filled(at(x, y), r.width() * 0.065, c); }
+            plus();
+        }
+        Icon::Cards => {
+            line(&[(0.32, 0.22), (0.32, 0.06), (0.92, 0.06), (0.92, 0.74), (0.7, 0.74)]);
+            line(&[(0.08, 0.24), (0.68, 0.24), (0.68, 0.94), (0.08, 0.94), (0.08, 0.2)]);
+        }
+        Icon::Clock => { p.circle_stroke(at(0.5, 0.5), r.width() * 0.42, s); line(&[(0.5, 0.24), (0.5, 0.52), (0.68, 0.64)]); }
+        Icon::Undo | Icon::Redo => {
+            let m = |v: Vec<(f32, f32)>| if i == Icon::Undo { v } else { v.into_iter().map(|q| (1.0 - q.0, q.1)).collect() };
+            line(&m([vec![(0.2, 0.36), (0.6, 0.36)], arc(0.62, 0.6, 0.24, -90.0, 90.0), vec![(0.34, 0.84)]].concat()));
+            fill(&m(vec![(0.02, 0.36), (0.32, 0.12), (0.32, 0.6)]));
+        }
+        Icon::Speaker => { fill(&[(0.06, 0.36), (0.26, 0.36), (0.5, 0.14), (0.5, 0.86), (0.26, 0.64), (0.06, 0.64)]); line(&arc(0.5, 0.5, 0.26, -50.0, 50.0)); line(&arc(0.5, 0.5, 0.44, -50.0, 50.0)); }
+        Icon::Lock => { fill(&[(0.18, 0.46), (0.82, 0.46), (0.82, 0.92), (0.18, 0.92)]); let mut v = arc(0.5, 0.34, 0.2, 180.0, 360.0); v.insert(0, (0.3, 0.5)); v.push((0.7, 0.5)); line(&v); }
+        Icon::Plus => { line(&[(0.5, 0.12), (0.5, 0.88)]); line(&[(0.12, 0.5), (0.88, 0.5)]); }
+    }
+}
+
+/// 아이콘만 있는 작은 버튼. `on`이면 노랗게 켜진다.
+pub fn icon_button(ui: &mut Ui, i: Icon, tip: &str, on: bool) -> Response { icon_button_sized(ui, i, tip, on, 26.0) }
+pub fn icon_button_sized(ui: &mut Ui, i: Icon, tip: &str, on: bool, side: f32) -> Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, ui.is_enabled(), on, tip));
+    named(ui, tip, r);
+    let hot = ui.is_enabled() && (resp.hovered() || resp.has_focus());
+    if hot || side > 30.0 { ui.painter().rect_filled(r, 2.0, if hot { EDGE } else { glass(RAISED) }); }
+    let c = if !ui.is_enabled() { MUTED.gamma_multiply(0.5) } else if on { AMBER } else if hot { TEXT } else { MUTED };
+    icon(ui.painter(), r.shrink(side * 0.24), i, c);
+    resp.on_hover_text(tip)
+}
+
+/// 글자가 없는 것도 자동 검증에서 이름으로 찾을 수 있게 자리를 적어 둔다.
+#[allow(unused_variables)]
+pub fn named(ui: &Ui, name: &str, r: Rect) {
+    #[cfg(feature = "harness")]
+    if ui.is_rect_visible(r) { crate::harness::NAMED.lock().unwrap().push((name.to_string(), r.center())); }
+}
+
+/// 켜고 끄는 스위치.
+pub fn toggle(ui: &mut Ui, on: &mut bool, name: &str) -> Response {
+    let (r, mut resp) = ui.allocate_exact_size(vec2(42.0, 22.0), Sense::click());
+    if resp.clicked() { *on = !*on; resp.mark_changed(); }
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), *on, name));
+    named(ui, name, r);
+    let t = ui.ctx().animate_bool_responsive(resp.id, *on);
+    ui.painter().rect(r, 11.0, RAISED.lerp_to_gamma(AMBER, t), Stroke::new(1.0_f32, if resp.hovered() { TEXT } else { EDGE }));
+    ui.painter().circle_filled(pos2(egui::lerp(r.min.x + 11.0..=r.max.x - 11.0, t), r.center().y), 8.0, if *on { INK } else { TEXT });
+    resp
+}
+
+/// 배경을 깔고 그 아래의 판으로 클릭이 새지 않게 막는다.
+pub fn block(ui: &mut Ui, r: Rect, id: &str) { ui.interact(r, ui.id().with(id), Sense::click_and_drag()); }
+
+/// 오른쪽 아래(또는 왼쪽 아래)에 맞춰 한 줄로 놓는다. 폭은 지난 프레임의 것을 쓴다.
+pub fn corner(ui: &mut Ui, id: &str, at: Pos2, right: bool, h: f32, plate: bool, add: impl FnOnce(&mut Ui)) -> f32 {
+    let key = Id::new(("corner", id));
+    let w: f32 = ui.data(|d| d.get_temp(key)).unwrap_or(1.0);
+    let min = pos2(if right { at.x - w } else { at.x }, at.y - h);
+    let r = Rect::from_min_size(min, vec2(w, h));
+    if plate && w > 2.0 {
+        ui.painter().rect_filled(r.expand2(vec2(8.0, 4.0)), 3.0, glass(INK));
+        block(ui, r.expand2(vec2(8.0, 4.0)), id);
+    }
+    let mut child = ui.new_child(UiBuilder::new().id_salt(id).max_rect(Rect::from_min_size(min, vec2(2000.0, h))).layout(Layout::left_to_right(Align::Center)));
+    child.spacing_mut().item_spacing.x = 4.0;
+    // 첫 프레임에는 폭을 모르므로 자리만 재고 보이지 않게 한다.
+    if w <= 1.0 { child.set_invisible(); }
+    add(&mut child);
+    let now = child.min_rect().width();
+    if (now - w).abs() > 0.5 { ui.data_mut(|d| d.insert_temp(key, now.max(1.1))); ui.ctx().request_repaint(); }
+    now
+}

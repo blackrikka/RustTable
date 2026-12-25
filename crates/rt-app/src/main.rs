@@ -9,7 +9,12 @@ mod docs;
 mod fog;
 #[cfg(feature = "harness")]
 mod harness;
+mod ink;
+mod library;
 mod lobby;
+mod mixer;
+mod pages;
+mod props;
 mod side;
 mod sound;
 mod table;

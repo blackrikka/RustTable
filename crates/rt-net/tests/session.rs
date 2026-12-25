@@ -1,5 +1,5 @@
 //! 실제 소켓으로 호스트 한 명과 여러 플레이어를 붙여 본다.
-use rt_core::{campaign::*, sheet::*, table::*, tracker::*};
+use rt_core::{campaign::*, draw::*, prop::*, sheet::*, table::*, tracker::*};
 use rt_net::{client::*, proto::*, server::*};
 use std::{io::{Read, Write}, sync::Arc, time::{Duration, Instant}};
 
@@ -56,6 +56,10 @@ fn chats_until(c: &Client, mark: &str) -> Vec<ChatBody> {
     all
 }
 
+fn with_map(asset: rt_core::table::AssetHash) -> ClientMsg {
+    ClientMsg::Setup(Box::new(Setup { map: Some(MapImage { asset, name: "성".into(), size: [10, 10] }), ..Scene::named("").setup() }))
+}
+
 fn token(control: Control) -> Token {
     Token { name: "고블린".into(), pos: [100.0, 100.0], control, ..Default::default() }
 }
@@ -82,7 +86,7 @@ fn wrong_gm_key_is_not_gm() {
     let h = host("", 4);
     let c = Client::connect(Login { addr: format!("127.0.0.1:{}", h.port), name: "가짜".into(), password: "".into(), gm_key: Some("x".into()) }, || {}).unwrap();
     welcome(&c);
-    c.send(ClientMsg::SetMap(None));
+    c.send(ClientMsg::Setup(Box::new(Scene::named("").setup())));
     assert!(notice(&c).contains("GM만"));
 }
 
@@ -183,7 +187,7 @@ fn big_map_transfers_without_blocking_chat() {
     std::thread::sleep(Duration::from_millis(100));
     gm.upload(bytes.clone());
     // 업로드가 끝나기 전에 맵을 걸어도 호스트가 도착을 기다렸다가 보내 준다.
-    gm.send(ClientMsg::SetMap(Some(MapImage { asset: hash, name: "성.png".into(), size: [10, 10] })));
+    gm.send(with_map(hash));
     let (mut chat_at, mut progress) = (None, 0);
     let got = wait(&a, "에셋", |e| match e {
         Event::AssetProgress(..) => {
@@ -318,7 +322,7 @@ fn campaign_survives_restart_and_rolls_back() {
         assert!(Host::start(cfg()).err().unwrap().contains("다른 창"));
         hash = gm.upload(image.clone());
         junk = gm.upload(Arc::new(vec![1; 10]));
-        gm.send(ClientMsg::SetMap(Some(MapImage { asset: hash, name: "성".into(), size: [10, 10] })));
+        gm.send(with_map(hash));
         gm.send(ClientMsg::PutToken(token(Control::Anyone)));
         token_set(&gm);
         gm.send(ClientMsg::Snapshot("전투 전".into()));
@@ -423,30 +427,227 @@ fn handouts_tracker_scenes_and_music() {
     let t = wait(&a, "순서", |e| if let Event::Msg(ServerMsg::Tracker(t)) = e { Some(t) } else { None });
     assert_eq!((t.entries.len(), t.current().unwrap().name.as_str()), (1, "리아"));
 
-    let id = gm.upload(Arc::new(vec![1, 2, 3]));
-    let id2 = gm.upload(Arc::new(vec![4, 5, 6]));
-    for (asset, secs) in [(id, 0.6), (id2, 100.0)] { gm.send(ClientMsg::AddTrack(Track { asset, name: "곡".into(), effect: false, secs })); }
-    gm.send(ClientMsg::Music(MusicCmd::Play(id)));
-    let music = |c: &Client| wait(c, "음악", |e| if let Event::Msg(ServerMsg::Music(m)) = e { Some(m) } else { None });
-    assert_eq!(music(&a).unwrap().asset, id);
-    // 곡이 끝나면 다음 곡으로 넘어간다.
-    assert_eq!(music(&a).unwrap().asset, id2);
-    std::thread::sleep(Duration::from_millis(400));
-    // 늦게 들어온 사람도 흐르던 위치부터 듣는다.
-    let p = view(&login(&h, "늦은이", "", false)).playing.unwrap();
-    assert!(p.asset == id2 && (0.35..2.0).contains(&p.at), "{p:?}");
-    gm.send(ClientMsg::Music(MusicCmd::Pause));
-    let at = music(&a).unwrap().at;
-    std::thread::sleep(Duration::from_millis(300));
-    gm.send(ClientMsg::Music(MusicCmd::Resume));
-    assert!((music(&a).unwrap().at - at).abs() < 0.1);
+    // 숨긴 참가자의 이름은 되돌린 뒤에도 새지 않는다.
+    gm.send(ClientMsg::Undo);
+    assert!(view(&a).tracker.entries.is_empty());
+}
 
+fn sounds(c: &Client) -> Vec<Playing> { wait(c, "소리", |e| if let Event::Msg(ServerMsg::Sound(m)) = e { Some(m) } else { None }) }
+
+#[test]
+fn music_and_effects_share_one_clock() {
+    let h = host("", 4);
+    let gm = login(&h, "마스터", "", true);
+    welcome(&gm);
+    let a = login(&h, "리아", "", false);
+    welcome(&a);
+    let id: Vec<_> = (0..4u8).map(|i| gm.upload(Arc::new(vec![i, 9, 9]))).collect();
+    let track = |i: usize, effect, secs, repeat| Track { asset: id[i], name: format!("소리 {i}"), effect, secs, volume: 0.5, repeat };
+    for t in [track(0, false, 0.5, Some(false)), track(1, false, 100.0, None), track(2, true, 100.0, None), track(3, true, 0.4, Some(true))] { gm.send(ClientMsg::AddTrack(t)); }
+    gm.send(ClientMsg::Sound(id[0], SoundCmd::Play));
+    assert_eq!((sounds(&a)[0].asset, sounds(&a).len()), (id[0], 0), "반복하지 않는 곡은 끝나면 멎는다");
+    gm.send(ClientMsg::Sound(id[0], SoundCmd::Play));
+    sounds(&a);
+    gm.send(ClientMsg::Sound(id[1], SoundCmd::Play));
+    let p = sounds(&a);
+    assert!(p.len() == 1 && p[0].asset == id[1] && p[0].repeat && p[0].volume == 0.5);
+    // 효과음은 음악과 겹치고, 짧은 것도 켜 두면 되풀이된다.
+    gm.send(ClientMsg::Sound(id[2], SoundCmd::Play));
+    sounds(&a);
+    gm.send(ClientMsg::Sound(id[3], SoundCmd::Play));
+    assert_eq!(sounds(&a).len(), 3);
+    gm.send(ClientMsg::Sound(id[1], SoundCmd::Seek(40.0)));
+    sounds(&a);
+    std::thread::sleep(Duration::from_millis(700));
+    // 늦게 들어온 사람도 흐르던 위치부터 듣는다.
+    let v = view(&login(&h, "늦은이", "", false)).playing;
+    let at = |v: &[Playing], i: usize| v.iter().find(|p| p.asset == id[i]).map(|p| p.at);
+    assert!((40.6..42.5).contains(&at(&v, 1).unwrap()) && at(&v, 3).unwrap() < 0.4, "{v:?}");
+    gm.send(ClientMsg::Sound(id[1], SoundCmd::Pause));
+    let was = at(&sounds(&a), 1).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    gm.send(ClientMsg::Sound(id[1], SoundCmd::Resume));
+    assert!((at(&sounds(&a), 1).unwrap() - was).abs() < 0.1);
+    gm.send(ClientMsg::SetTrack(Track { volume: 0.2, ..track(1, false, 1.0, None) }));
+    let p = sounds(&a);
+    let one = p.iter().find(|p| p.asset == id[1]).unwrap();
+    assert!(one.volume == 0.2 && one.secs == 100.0 && one.at >= was);
+    // 효과음은 하나만 골라 멈출 수 있고, 목록에서 지워도 멎는다.
+    gm.send(ClientMsg::Sound(id[3], SoundCmd::Stop));
+    assert_eq!(sounds(&a).len(), 2);
+    gm.send(ClientMsg::RemoveTrack(id[2]));
+    assert!(sounds(&a).iter().all(|p| p.asset == id[1]));
+    a.send(ClientMsg::Sound(id[1], SoundCmd::Stop));
+    assert!(notice(&a).contains("GM만"));
+}
+
+fn page(c: &Client) -> (ItemId, Scene, Vec<Prop>) { wait(c, "페이지", |e| if let Event::Msg(ServerMsg::Page { id, scene, props }) = e { Some((id, *scene, props)) } else { None }) }
+fn gm_view(c: &Client, mut f: impl FnMut(&GmView) -> bool) -> GmView { wait(c, "GM 정보", |e| if let Event::Msg(ServerMsg::Gm(g)) = e { Some(g).filter(|g| f(g)) } else { None }) }
+
+#[test]
+fn everyone_can_look_at_a_different_page() {
+    let h = host("", 4);
+    let gm = login(&h, "마스터", "", true);
+    welcome(&gm);
+    let a = login(&h, "리아", "", false);
+    welcome(&a);
+    let b = login(&h, "카일", "", false);
+    welcome(&b);
     gm.send(ClientMsg::PutToken(token(Control::Anyone)));
-    gm.send(ClientMsg::AddScene(Box::new(Scene::named("지하"))));
-    let s = wait(&a, "장면", |e| if let Event::Msg(ServerMsg::Scene(s)) = e { Some(s) } else { None });
+    let t = token_set(&b);
+    token_set(&a);
+    // 새 페이지는 만든 GM만 본다.
+    gm.send(ClientMsg::AddPage(Box::new(Scene::named("지하"))));
+    let (cave, s, _) = page(&gm);
     assert!(s.name == "지하" && s.tokens.is_empty());
-    gm.send(ClientMsg::ShowScene(1));
-    assert_eq!(wait(&a, "장면", |e| if let Event::Msg(ServerMsg::Scene(s)) = e { Some(s) } else { None }).tokens.len(), 1);
+    gm.send(ClientMsg::PutToken(token(Control::GmOnly)));
+    token_set(&gm);
+    let seen = |v: &[ServerMsg]| v.iter().any(|m| matches!(m, ServerMsg::Page { .. } | ServerMsg::TokenSet(_)));
+    assert!(!seen(&sync(&gm, &a, "1")));
+    gm.send(ClientMsg::SendPage("리아".into(), Some(cave)));
+    assert_eq!(page(&a).1.tokens.len(), 1);
+    let g = gm_view(&gm, |g| g.places.get("리아") == Some(&cave));
+    assert!(g.places["카일"] == 1 && g.places["마스터"] == cave && g.active == 1 && g.pages.len() == 2);
+    // 다른 페이지의 일은 전해지지 않고, 그 페이지의 토큰도 만질 수 없다.
+    b.send(ClientMsg::MoveToken { id: t.id, pos: [500.0, 500.0], done: true });
+    b.send(ClientMsg::MapPing([1.0, 1.0]));
+    a.send(ClientMsg::MoveToken { id: t.id, pos: [900.0, 900.0], done: true });
+    assert!(!sync(&b, &a, "2").iter().any(|m| matches!(m, ServerMsg::TokenMoved { .. } | ServerMsg::MapPing { .. })));
+    // 다시 들어와도 보던 페이지가 열린다.
+    drop(a);
+    wait(&gm, "퇴장", |e| matches!(e, Event::Msg(ServerMsg::Players(p)) if p.len() == 2).then_some(()));
+    let a = login(&h, "리아", "", false);
+    assert_eq!(view(&a).page, cave);
+    gm.send(ClientMsg::AllPage(1));
+    assert_eq!(page(&a).1.tokens[&t.id].pos, [525.0, 525.0]);
+    assert_eq!(page(&gm).0, 1);
+    a.send(ClientMsg::LookPage(cave));
+    assert!(notice(&a).contains("GM만"));
+    gm.send(ClientMsg::CopyPage(cave));
+    let (copy, s, _) = page(&gm);
+    assert!(s.name == "지하 사본" && s.tokens.len() == 1 && s.tokens.iter().all(|(k, t)| *k == t.id));
+    gm.send(ClientMsg::RemovePage(copy));
+    assert_eq!(page(&gm).0, 1);
+    // 지운 페이지도 되돌리면 살아난다.
+    gm.send(ClientMsg::Undo);
+    assert!(view(&gm).gm.unwrap().pages.iter().any(|p| p.id == copy));
+}
+
+#[test]
+fn props_dice_decks_and_timers() {
+    let h = host("", 4);
+    let gm = login(&h, "마스터", "", true);
+    welcome(&gm);
+    let a = login(&h, "리아", "", false);
+    welcome(&a);
+    let prop = |c: &Client| wait(c, "물건", |e| if let Event::Msg(ServerMsg::Prop(_, Some(p))) = e { Some(p) } else { None });
+    let gone = |c: &Client| wait(c, "물건 치움", |e| if let Event::Msg(ServerMsg::Prop(i, None)) = e { Some(i) } else { None });
+    let base = |kind| Prop { id: 0, page: Some(1), name: "점술".into(), pos: [100.0, 100.0], size: [70.0, 100.0], angle: 0.0, order: 1, locked: false, hidden: false, open: true, kind };
+    let card = |n: u8| Card { front: [n; 32], name: format!("{n}") };
+    gm.send(ClientMsg::PutProp(base(PropKind::Deck { cards: vec![card(1), card(2)], back: Some([9; 32]), up: false })));
+    let d = prop(&a);
+    assert!(matches!(&d.kind, PropKind::Deck { cards, .. } if cards.len() == 2 && cards.iter().all(|c| c.front == NO_ASSET)));
+    a.send(ClientMsg::ActProp(d.id, PropAct::Draw));
+    prop(&a);
+    let c = prop(&a);
+    assert!(matches!(c.kind, PropKind::Image { front, up: true, deck: Some(i), .. } if front == [2; 32] && i == d.id) && c.pos[0] > 150.0);
+    // 고치는 사이에 뽑은 카드가 되살아나지 않는다.
+    gm.send(ClientMsg::PutProp(Prop { name: "타로".into(), ..base(PropKind::Deck { cards: vec![card(1), card(2)], back: None, up: true }) }.with_id(d.id)));
+    assert!(matches!(&prop(&a).kind, PropKind::Deck { cards, .. } if cards.len() == 1));
+    a.send(ClientMsg::ActProp(d.id, PropAct::Add(card(3))));
+    assert!(notice(&a).contains("GM만"));
+    a.send(ClientMsg::ActProp(d.id, PropAct::Put(c.id)));
+    assert_eq!((gone(&gm), gone(&a)), (c.id, c.id));
+    prop(&a);
+    gm.send(ClientMsg::ActProp(d.id, PropAct::Draw));
+    gm.send(ClientMsg::ActProp(d.id, PropAct::Gather));
+    gone(&a);
+    assert!(matches!(&prop(&a).kind, PropKind::Deck { cards, .. } if cards.len() == 2));
+
+    gm.send(ClientMsg::PutProp(Prop { page: None, open: false, ..base(PropKind::Dice { sides: 6, value: 1 }) }));
+    let dice = prop(&a);
+    a.send(ClientMsg::ActProp(dice.id, PropAct::Roll));
+    assert!(notice(&a).contains("GM만"));
+    gm.send(ClientMsg::ActProp(dice.id, PropAct::Roll));
+    let total = wait(&a, "굴림", |e| if let Event::Msg(ServerMsg::Chat(ChatEntry { body: ChatBody::Roll { roll, .. }, .. })) = e { Some(roll.total) } else { None });
+    assert!(matches!(prop(&a).kind, PropKind::Dice { value, .. } if value as i64 == total));
+
+    gm.send(ClientMsg::PutProp(base(PropKind::Timer { total: 1.0, left: 1.0, running: false })));
+    let t = prop(&a);
+    gm.send(ClientMsg::ActProp(t.id, PropAct::Start));
+    prop(&a);
+    std::thread::sleep(Duration::from_millis(400));
+    let v = view(&login(&h, "늦은이", "", false));
+    assert!(v.props.len() == 3 && v.props.iter().any(|p| matches!(p.kind, PropKind::Timer { left, running: true, .. } if (0.3..0.7).contains(&left))), "{v:?}");
+    assert!(matches!(prop(&a).kind, PropKind::Timer { left, running: false, .. } if left == 0.0));
+    // 다른 페이지로 가면 모든 페이지에 두는 것만 남는다.
+    gm.send(ClientMsg::AddPage(Box::new(Scene::named("지하"))));
+    let (id, _, props) = page(&gm);
+    assert!(props.len() == 1 && props[0].id == dice.id);
+    gm.send(ClientMsg::AllPage(id));
+    assert_eq!(page(&a).2.len(), 1);
+    gm.send(ClientMsg::PutProp(Prop { hidden: true, ..dice.clone() }));
+    assert_eq!(gone(&a), dice.id);
+    gm.send(ClientMsg::MoveProp { id: dice.id, pos: [9.0, 9.0], done: true });
+    assert_eq!(prop(&gm).pos, [100.0, 100.0]);
+    assert_eq!(prop(&gm).pos, [9.0, 9.0]);
+}
+
+trait WithId { fn with_id(self, id: ItemId) -> Self; }
+impl WithId for Prop { fn with_id(self, id: ItemId) -> Prop { Prop { id, ..self } } }
+
+#[test]
+fn gm_undoes_only_what_the_gm_did() {
+    let h = host("", 4);
+    let gm = login(&h, "마스터", "", true);
+    welcome(&gm);
+    let a = login(&h, "리아", "", false);
+    welcome(&a);
+    let history = |c: &Client| wait(c, "기록", |e| if let Event::Msg(ServerMsg::History { undo, redo }) = e { Some((undo.len(), redo.len())) } else { None });
+    history(&gm);
+    for i in 0..7 { gm.send(ClientMsg::PutToken(Token { pos: [100.0 * i as f32, 0.0], ..token(Control::Anyone) })); }
+    let ids: Vec<_> = (0..7).map(|_| token_set(&a).id).collect();
+    // 끄는 동안의 여러 메시지는 한 번의 일이다.
+    for (x, done) in [(300.0, false), (400.0, false), (500.0, true)] { gm.send(ClientMsg::MoveToken { id: ids[0], pos: [x, 0.0], done }); }
+    for _ in 0..3 { moved(&a); }
+    a.send(ClientMsg::MoveToken { id: ids[1], pos: [900.0, 900.0], done: true });
+    moved(&a);
+    gm.send(ClientMsg::Undo);
+    let v = view(&a);
+    assert!(v.scene.tokens[&ids[0]].pos[0] < 100.0 && v.scene.tokens[&ids[1]].pos[0] > 800.0);
+    for _ in 0..5 { gm.send(ClientMsg::Undo); }
+    assert!(wait(&gm, "끝", |e| if let Event::Msg(ServerMsg::Notice(n)) = e { Some(n).filter(|n| !n.starts_with("되돌림")) } else { None }).contains("없습니다"));
+    sync(&gm, &a, "x");
+    gm.send(ClientMsg::Redo);
+    assert_eq!(view(&a).scene.tokens.len(), 4, "다섯 번까지만 되돌린다");
+    a.send(ClientMsg::Undo);
+    assert!(notice(&a).contains("GM만"));
+}
+
+#[test]
+fn library_is_saved_and_only_the_gm_sees_it() {
+    let dir = Temp::new("library");
+    let cfg = || HostConfig { file: Some(dir.file()), ..config("", 4) };
+    let hash;
+    {
+        let h = Host::start(cfg()).unwrap();
+        let gm = login(&h, "마스터", "", true);
+        welcome(&gm);
+        hash = gm.upload(Arc::new(vec![5; 500]));
+        gm.send(ClientMsg::PutPicture(Picture { id: 0, shelf: Shelf::Front, name: "성".into(), asset: hash, size: [10, 10] }));
+        let p = gm_view(&gm, |g| g.library.len() == 1).library.remove(0);
+        gm.send(ClientMsg::PutPicture(Picture { shelf: Shelf::Marker, name: "깃발".into(), ..p }));
+        gm_view(&gm, |g| g.library[0].name == "깃발");
+        let a = login(&h, "리아", "", false);
+        assert!(view(&a).gm.is_none());
+        sync(&gm, &gm, "끝");
+    }
+    let h = Host::start(cfg()).unwrap();
+    let gm = login(&h, "마스터", "", true);
+    let g = view(&gm).gm.unwrap();
+    assert_eq!((g.library.len(), g.library[0].shelf, g.library[0].asset), (1, Shelf::Marker, hash));
+    gm.send(ClientMsg::WantAsset(hash));
+    assert_eq!(wait(&gm, "그림", |e| if let Event::Asset(_, b) = e { Some(b.len()) } else { None }), 500);
 }
 
 #[test]
@@ -456,12 +657,36 @@ fn drawings_belong_to_their_owner() {
     welcome(&a);
     let b = login(&h, "카일", "", false);
     welcome(&b);
-    a.send(ClientMsg::Draw { color: [1, 2, 3], shape: Shape::Line { from: [0.0; 2], to: [9.0; 2] } });
-    let id = wait(&b, "그림", |e| if let Event::Msg(ServerMsg::Drawing(id, Some(_))) = e { Some(id) } else { None });
-    b.send(ClientMsg::Erase(Some(id)));
+    let line = Drawing { layer: Layer::Map, width: 2.0, ..Drawing::new(Shape::Line { from: [0.0; 2], to: [90.0, 0.0] }, [1, 2, 3]) };
+    a.send(ClientMsg::Draw(0, line.clone()));
+    let id = wait(&b, "그림", |e| if let Event::Msg(ServerMsg::Drawing(id, Some(d))) = e { assert!(d.owner == "리아" && d.layer == Layer::Token); Some(id) } else { None });
+    b.send(ClientMsg::Erase(id));
     assert!(notice(&b).contains("다른 사람"));
-    a.send(ClientMsg::Erase(Some(id)));
+    b.send(ClientMsg::Draw(id, line.clone()));
+    assert!(notice(&b).contains("다른 사람"));
+    // 지우개는 자기 그림만, 닿은 곳만 지운다.
+    let rub = |layer| ClientMsg::Rub { layer, path: vec![[45.0, 0.0]], radius: 5.0, strength: 1.0 };
+    b.send(rub(Layer::Token));
+    a.send(rub(Layer::Token));
+    let piece = |c: &Client| wait(c, "조각", |e| if let Event::Msg(ServerMsg::Drawing(id, Some(d))) = e { Some((id, d)) } else { None });
+    let (one, two) = (piece(&b), piece(&b));
+    assert!(one.0 == id && one.1.shape.points().last().unwrap()[0] < 41.0 && two.1.shape.points()[0][0] > 49.0);
+    a.send(ClientMsg::Erase(id));
     wait(&b, "지움", |e| matches!(e, Event::Msg(ServerMsg::Drawing(_, None))).then_some(()));
+    // 맵 레이어의 그림은 GM이 나중에도 고치고, GM 레이어의 그림은 새지 않는다.
+    let gm = login(&h, "마스터", "", true);
+    welcome(&gm);
+    gm.send(ClientMsg::Draw(0, line.clone()));
+    let (m, d) = piece(&b);
+    assert_eq!(d.layer, Layer::Map);
+    gm.send(ClientMsg::Draw(m, Drawing { shape: d.shape.shifted([10.0, 0.0]), ..d }));
+    assert_eq!(piece(&b).1.shape.points()[0], [10.0, 0.0]);
+    a.send(rub(Layer::Map));
+    gm.send(rub(Layer::Token));
+    gm.send(ClientMsg::Draw(0, Drawing { layer: Layer::Gm, ..line }));
+    assert!(!sync(&gm, &b, "끝").iter().any(|x| matches!(x, ServerMsg::Drawing(i, d) if *i == m || d.is_some())));
+    gm.send(ClientMsg::EraseAll(Layer::Map));
+    wait(&b, "모두 지움", |e| matches!(e, Event::Msg(ServerMsg::Drawing(i, None)) if i == m).then_some(()));
 }
 
 /// 실제 인터넷과 공개 릴레이를 쓴다: `cargo test -p rt-net --test session -- --ignored`

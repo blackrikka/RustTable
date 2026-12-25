@@ -4,7 +4,7 @@ use rt_core::{campaign::Campaign, table::AssetHash};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{collections::BTreeSet, path::Path, time::{SystemTime, UNIX_EPOCH}};
 
-const FORMAT: i64 = 2;
+const FORMAT: i64 = 3;
 /// 자동 스냅샷을 몇 개까지 남길지. 직접 만든 스냅샷은 지우지 않는다.
 const KEEP_AUTO: i64 = 24;
 pub const AUTO_LABEL: &str = "자동";

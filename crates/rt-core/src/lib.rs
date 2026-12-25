@@ -2,6 +2,8 @@
 pub mod campaign;
 pub mod coc;
 pub mod dice;
+pub mod draw;
+pub mod prop;
 pub mod sheet;
 pub mod sight;
 pub mod table;

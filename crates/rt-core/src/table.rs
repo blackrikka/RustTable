@@ -1,4 +1,5 @@
 //! 장면: 맵, 격자, 토큰, 벽, 조명, 그림. 호스트가 원본을 갖고, 클라이언트는 사본을 갖는다.
+use crate::draw::Drawing;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -200,38 +201,6 @@ impl Wall {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Light { pub pos: Pt, /** 칸 */ pub radius: f32, pub color: [u8; 3] }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum Shape {
-    Free(Vec<Pt>),
-    Circle { center: Pt, edge: Pt },
-    /// 길이만큼 벌어지는 원뿔 (끝 폭 = 길이).
-    Cone { from: Pt, to: Pt },
-    Line { from: Pt, to: Pt },
-}
-
-pub const MAX_STROKE: usize = 500;
-
-impl Shape {
-    pub fn points(&self) -> Vec<Pt> {
-        match self {
-            Shape::Free(p) => p.clone(),
-            Shape::Circle { center: a, edge: b } | Shape::Cone { from: a, to: b } | Shape::Line { from: a, to: b } => vec![*a, *b],
-        }
-    }
-    pub fn valid(&self) -> bool {
-        let p = self.points();
-        (2..=MAX_STROKE).contains(&p.len()) && p.iter().all(|p| valid_pos(*p))
-    }
-    /// 원뿔의 세 꼭짓점.
-    pub fn cone(from: Pt, to: Pt) -> [Pt; 3] {
-        let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
-        [from, [to[0] - dy * 0.5, to[1] + dx * 0.5], [to[0] + dy * 0.5, to[1] - dx * 0.5]]
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Drawing { pub owner: String, pub color: [u8; 3], pub shape: Shape }
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Weather {
     #[default]
@@ -256,10 +225,67 @@ pub struct Scene {
     /// 장면 전체가 밝은가. 끄면 빛과 암시야가 닿는 곳만 보인다.
     pub daylight: bool,
     pub weather: Weather,
+    /// 맵의 폭과 높이 (기본 단위). 0이면 아직 정하지 않은 옛 장면이다.
+    pub size: [f32; 2],
+    /// 기본 단위 하나의 맵 픽셀 수.
+    pub unit: f32,
+    /// 이미지의 비율을 지키면서 맵을 채우고 남는 곳을 자른다. 끄면 맵 크기에 맞춰 늘인다.
+    pub trim: bool,
+    /// 맵 밖까지 화면 전체를 채우는 그림.
+    pub background: Option<MapImage>,
+}
+
+pub const DEFAULT_SIZE: [f32; 2] = [64.0, 36.0];
+
+/// 맵 설정과 분위기. 한꺼번에 주고받는다.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Setup {
+    pub map: Option<MapImage>,
+    pub background: Option<MapImage>,
+    pub size: [f32; 2],
+    pub unit: f32,
+    pub trim: bool,
+    pub grid: Grid,
+    pub fog: bool,
+    pub daylight: bool,
+    pub weather: Weather,
+}
+
+impl Setup {
+    pub fn valid(&self) -> bool {
+        self.size.iter().all(|s| (1.0..=1000.0).contains(s)) && (4.0..=1000.0).contains(&self.unit) && self.size.iter().all(|s| s * self.unit <= MAX_COORD) && self.grid.valid()
+            && [&self.map, &self.background].into_iter().flatten().all(|m| m.size.iter().all(|s| (1..=20_000).contains(s)))
+    }
+    /// 그림의 원래 크기를 맵 크기로 삼는다.
+    pub fn fit_image(&mut self) {
+        if let Some(m) = &self.map { self.size = m.size.map(|s| (s as f32 / self.unit).clamp(1.0, 1000.0)); }
+    }
 }
 
 impl Scene {
-    pub fn named(name: &str) -> Self { Scene { name: name.into(), daylight: true, ..Default::default() } }
+    pub fn named(name: &str) -> Self { Scene { name: name.into(), daylight: true, size: DEFAULT_SIZE, unit: Grid::default().cell, trim: true, ..Default::default() } }
+
+    /// 맵의 크기 (맵 픽셀).
+    pub fn extent(&self) -> [f32; 2] { self.size.map(|s| s * self.unit) }
+
+    pub fn setup(&self) -> Setup {
+        Setup { map: self.map.clone(), background: self.background.clone(), size: self.size, unit: self.unit, trim: self.trim, grid: self.grid.clone(), fog: self.fog, daylight: self.daylight, weather: self.weather }
+    }
+    pub fn set_setup(&mut self, s: Setup) {
+        (self.map, self.background, self.size, self.unit, self.trim) = (s.map, s.background, s.size, s.unit, s.trim);
+        (self.grid, self.fog, self.daylight, self.weather) = (s.grid, s.fog, s.daylight, s.weather);
+    }
+
+    /// 크기가 없던 옛 장면은 그림의 크기를 그대로 맵 크기로 삼는다. 좌표는 바뀌지 않는다.
+    pub fn upgrade(&mut self) {
+        if self.unit < 4.0 { self.unit = self.grid.cell.clamp(8.0, 1000.0); }
+        if self.size.iter().any(|s| *s < 1.0) {
+            let mut s = self.setup();
+            s.size = DEFAULT_SIZE;
+            s.fit_image();
+            self.size = s.size;
+        }
+    }
 
     /// 두 지점 사이를 벽이 막는가.
     pub fn move_blocked(&self, a: Pt, b: Pt) -> bool {
@@ -267,13 +293,14 @@ impl Scene {
     }
 
     pub fn assets(&self) -> impl Iterator<Item = AssetHash> + '_ {
-        self.map.iter().map(|m| m.asset).chain(self.tokens.values().filter_map(|t| t.image))
+        self.map.iter().chain(&self.background).map(|m| m.asset).chain(self.tokens.values().filter_map(|t| t.image))
     }
 
     /// 이 사람에게 보내도 되는 부분만 남긴다.
     pub fn view_for(&self, p: &Player) -> Scene {
         let mut s = self.clone();
         s.tokens.retain(|_, t| t.visible_to(p));
+        s.drawings.retain(|_, d| p.gm || d.layer != Layer::Gm);
         s
     }
 }
@@ -309,6 +336,21 @@ mod tests {
         }
         assert_eq!(g.distance(g.hex_center((0, 0)), g.hex_center((2, -1))), 2.0);
         assert_eq!(g.distance(g.hex_center((0, 0)), g.hex_center((2, 1))), 3.0);
+    }
+
+    #[test]
+    fn old_scenes_keep_their_size() {
+        let mut s: Scene = serde_json::from_str(r#"{"name":"옛","map":{"asset":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"name":"m","size":[1400,700]},"grid":{"kind":"Square","cell":50,"offset":[0,0],"show":true,"snap":true,"scale":5,"unit":"ft"}}"#).unwrap();
+        s.upgrade();
+        assert_eq!((s.unit, s.size, s.extent()), (50.0, [28.0, 14.0], [1400.0, 700.0]));
+        let n = Scene::named("새");
+        assert!(n.size == [64.0, 36.0] && n.setup().valid());
+        let mut u = n.setup();
+        u.size = [0.0, 3.0];
+        assert!(!u.valid());
+        let mut c = n.clone();
+        c.set_setup(s.setup());
+        assert_eq!(c.setup(), s.setup());
     }
 
     #[test]

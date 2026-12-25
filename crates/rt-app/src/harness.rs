@@ -6,7 +6,10 @@
 //! `clear`는 입력 칸을 비운다.
 use crate::lobby::Lobby;
 use eframe::egui::{self, *};
-use std::{collections::VecDeque, time::{Duration, Instant}};
+use std::{collections::VecDeque, sync::Mutex, time::{Duration, Instant}};
+
+/// 아이콘처럼 글자가 없는 것들의 이름과 자리. 프레임마다 새로 적는다.
+pub static NAMED: Mutex<Vec<(String, Pos2)>> = Mutex::new(vec![]);
 
 #[derive(Default)]
 pub struct Harness {
@@ -19,7 +22,7 @@ pub struct Harness {
     prefill: Vec<(String, String)>,
 }
 
-enum Step { Wait(u64), Events(Vec<egui::Event>), Drop(String), Shot(String), Tap(String), See(String), Close, Quit }
+enum Step { Wait(u64), Events(Vec<egui::Event>), Down(Key, bool), Drop(String), Shot(String), Tap(String, u8), See(String), Close, Quit }
 
 impl Harness {
     /// `--이름 값` 인자는 시작 화면을 채우고, `--script 파일`은 재생할 스크립트다.
@@ -76,14 +79,28 @@ impl Harness {
                 "scroll" => s.push_back(ev(vec![egui::Event::PointerMoved(pos2(n[0], n[1])), egui::Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, n[2]), modifiers: Modifiers::NONE }])),
                 "text" => s.push_back(ev(vec![egui::Event::Text(rest.into())])),
                 "key" => {
-                    let key = Key::from_name(rest).expect("key");
+                    let (modifiers, name) = match rest.strip_prefix("Ctrl+") { Some(n) => (Modifiers::COMMAND | Modifiers::CTRL, n), None => (Modifiers::NONE, rest) };
+                    let key = Key::from_name(name).expect("key");
                     for pressed in [true, false] {
-                        s.push_back(ev(vec![egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]));
+                        s.push_back(ev(vec![egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]));
                     }
+                }
+                // 누르고 있기: `press W 400`
+                "press" => {
+                    let (k, ms) = rest.split_once(' ').unwrap();
+                    let key = Key::from_name(k).expect("key");
+                    s.extend([Step::Down(key, true), Step::Wait(ms.parse().unwrap()), Step::Down(key, false)]);
+                }
+                "dclick" => {
+                    let p = pos2(n[0], n[1]);
+                    s.push_back(ev(vec![egui::Event::PointerMoved(p)]));
+                    for b in [true, false, true, false] { s.push_back(ev(vec![button(p, b)])); }
+                    s.push_back(Step::Wait(100));
                 }
                 "drop" => s.push_back(Step::Drop(rest.into())),
                 "shot" => s.extend([Step::Wait(150), Step::Shot(rest.into()), Step::Wait(150)]),
-                "tap" => s.extend([Step::Tap(rest.into()), Step::Wait(120)]),
+                // `tap2`는 두 번, `rtap`은 오른쪽으로 누른다.
+                "tap" | "tap2" | "rtap" => s.extend([Step::Tap(rest.into(), match cmd { "tap2" => 2, "rtap" => 3, _ => 1 }), Step::Wait(150)]),
                 "see" => s.push_back(Step::See(rest.into())),
                 "clear" => s.push_back(ev(vec![egui::Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND }, egui::Event::Key { key: Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }])),
                 "close" => s.push_back(Step::Close),
@@ -102,6 +119,7 @@ impl Harness {
         match self.steps.front_mut() {
             Some(Step::Wait(ms)) => self.until = Some(Instant::now() + Duration::from_millis(*ms)),
             Some(Step::Events(e)) => raw.events.append(e),
+            Some(Step::Down(key, pressed)) => raw.events.push(egui::Event::Key { key: *key, physical_key: None, pressed: *pressed, repeat: false, modifiers: Modifiers::NONE }),
             Some(Step::Drop(p)) => raw.dropped_files.push(DroppedFile { path: Some(std::mem::take(p).into()), ..Default::default() }),
             // 화면에 명령을 내리는 단계는 after_frame에서 처리한다.
             _ => return,
@@ -111,6 +129,7 @@ impl Harness {
 
     pub fn after_frame(&mut self, ctx: &egui::Context) {
         ctx.request_repaint();
+        let named = std::mem::take(&mut *NAMED.lock().unwrap());
         for e in ctx.input(|i| i.events.clone()) {
             if let (egui::Event::Screenshot { image, .. }, Some(p)) = (e, self.shot.take()) {
                 let raw = image.pixels.iter().flat_map(|c| c.to_array()).collect();
@@ -118,17 +137,18 @@ impl Harness {
             }
         }
         if self.until.is_some() || self.shot.is_some() { return; }
-        if let Some(Step::Tap(s) | Step::See(s)) = self.steps.front() {
+        if let Some(Step::Tap(s, _) | Step::See(s)) = self.steps.front() {
             let (label, nth) = s.rsplit_once('#').and_then(|(l, n)| Some((l, n.parse::<usize>().ok()?))).unwrap_or((s, 1));
             let since = *self.since.get_or_insert_with(Instant::now);
-            let Some(at) = find(ctx, label).into_iter().nth(nth - 1) else {
+            let Some(at) = find(ctx, label).into_iter().chain(named.iter().filter(|n| n.0 == label).map(|n| n.1)).nth(nth - 1) else {
                 if since.elapsed() > Duration::from_secs(15) { eprintln!("화면에서 찾지 못함: {s}"); std::process::exit(3); }
                 return;
             };
             self.since = None;
-            if let Some(Step::Tap(_)) = self.steps.pop_front() {
-                let button = |pressed| egui::Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-                for e in [button(false), button(true), egui::Event::PointerMoved(at)] { self.steps.push_front(Step::Events(vec![e])); }
+            if let Some(Step::Tap(_, how)) = self.steps.pop_front() {
+                let button = |pressed| egui::Event::PointerButton { pos: at, button: if how == 3 { PointerButton::Secondary } else { PointerButton::Primary }, pressed, modifiers: Modifiers::NONE };
+                for _ in 0..how.min(2).max(1) - u8::from(how == 3) { for e in [button(false), button(true)] { self.steps.push_front(Step::Events(vec![e])); } }
+                self.steps.push_front(Step::Events(vec![egui::Event::PointerMoved(at)]));
             }
             return;
         }
