@@ -40,7 +40,7 @@ fn volume(ui: &mut Ui, v: &mut f32, w: f32, name: &str) -> Response {
     ui.spacing_mut().slider_width = w;
     let r = ui.add(Slider::new(v, 0.0..=1.0).show_value(false));
     named(ui, name, r.rect);
-    r.on_hover_text(format!("음량 {:.0}%", *v * 100.0))
+    r.on_hover_text("볼륨 조절")
 }
 
 impl Table {
@@ -77,11 +77,15 @@ impl Table {
         ui.add_space(8.0);
         section(ui, "내 화면과 소리");
         let before = self.prefs;
-        for (v, n) in [(&mut self.prefs.music, "음악"), (&mut self.prefs.effect, "효과음")] {
+        for (v, n) in [(&mut self.prefs.music, "음악"), (&mut self.prefs.effect, "효과음"), (&mut self.prefs.dice, "주사위")] {
             ui.horizontal(|ui| {
                 ui.add_sized([44.0, 20.0], Label::new(n));
                 volume(ui, v, 150.0, n);
                 ui.label(muted(format!("{:.0}%", *v * 100.0)));
+                if n == "주사위" {
+                    let mute = &mut self.prefs.dice_mute;
+                    if icon_button(ui, if *mute { Icon::Mute } else { Icon::Speaker }, if *mute { "주사위 소리 켜기" } else { "주사위 음소거" }, *mute).clicked() { *mute = !*mute; }
+                }
             });
         }
         ui.horizontal(|ui| {
@@ -92,7 +96,7 @@ impl Table {
         });
         ui.checkbox(&mut self.prefs.weather, "날씨 효과 보기");
         ui.label(muted("여기 있는 것은 내 PC에만 적용됩니다."));
-        if self.prefs != before { self.sound.send(Cmd::Volume { music: self.prefs.music, effect: self.prefs.effect }); }
+        if self.prefs != before { self.sound.send(self.prefs.volume()); }
     }
 
     fn now_playing(&mut self, ui: &mut Ui, me: &Player, effect: bool) {
@@ -104,7 +108,7 @@ impl Table {
                 ui.allocate_ui_with_layout(vec2(ui.available_width(), 26.0), Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     if me.gm {
-                        if icon_button(ui, Icon::Close, "재생 끝내기", false).clicked() { self.send(ClientMsg::Sound(p.asset, SoundCmd::Stop)); }
+                        if icon_button(ui, Icon::Close, "정지", false).clicked() { self.send(ClientMsg::Sound(p.asset, SoundCmd::Stop)); }
                         let mut v = p.volume;
                         if volume(ui, &mut v, 84.0, "지금 음량").changed() { self.mix(ui.ctx(), p.asset, v); }
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
@@ -143,12 +147,12 @@ impl Table {
                 ui.add(Label::new(RichText::new(&t.name).size(13.5).color(if now.is_some() { TEXT } else { MUTED })).truncate());
                 ui.horizontal(|ui| {
                     let on = now.is_some();
-                    if icon_button(ui, if on { Icon::Stop } else { Icon::Play }, &format!("{} {}", t.name, if on { "정지" } else { "재생" }), on).clicked() { self.send(ClientMsg::Sound(t.asset, if on { SoundCmd::Stop } else { SoundCmd::Play })); }
-                    if icon_button(ui, Icon::Loop, &format!("{} 반복", t.name), t.repeats()).clicked() { self.send(ClientMsg::SetTrack(Track { repeat: Some(!t.repeats()), ..t.clone() })); }
+                    if icon_button(ui, if on { Icon::Stop } else { Icon::Play }, if on { "정지" } else { "재생" }, on).clicked() { self.send(ClientMsg::Sound(t.asset, if on { SoundCmd::Stop } else { SoundCmd::Play })); }
+                    if icon_button(ui, Icon::Loop, if t.repeats() { "반복 해제" } else { "반복 재생" }, t.repeats()).clicked() { self.send(ClientMsg::SetTrack(Track { repeat: Some(!t.repeats()), ..t.clone() })); }
                     let mut v = t.volume;
                     let w = (ui.available_width() - 40.0).max(60.0);
                     if volume(ui, &mut v, w, &format!("{} 음량", t.name)).changed() { self.mix(ui.ctx(), t.asset, v); }
-                    let b = icon_button(ui, Icon::Dots, &format!("{} 설정", t.name), false);
+                    let b = icon_button(ui, Icon::Dots, "추가 설정", false);
                     let id = ui.make_persistent_id("more");
                     if b.clicked() { ui.memory_mut(|m| m.toggle_popup(id)); }
                     popup_below_widget(ui, id, &b, PopupCloseBehavior::CloseOnClickOutside, |ui| {
@@ -165,7 +169,7 @@ impl Table {
                             if ui.add(TextEdit::singleline(n).char_limit(80).desired_width(120.0)).lost_focus() && !n.trim().is_empty() && *n != t.name { let name = n.clone(); self.send(ClientMsg::SetTrack(Track { name, ..t.clone() })); }
                         });
                         if ui.button(if effect { "음악으로 옮기기" } else { "효과음으로 옮기기" }).clicked() { self.send(ClientMsg::SetTrack(Track { effect: !effect, repeat: None, ..t.clone() })); done = true; }
-                        if danger(ui, "목록에서 삭제").clicked() { self.send(ClientMsg::RemoveTrack(t.asset)); done = true; }
+                        if danger(ui, "삭제").clicked() { self.send(ClientMsg::RemoveTrack(t.asset)); done = true; }
                         if done { ui.memory_mut(|m| m.close_popup()); }
                     });
                 });

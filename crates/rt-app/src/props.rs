@@ -1,7 +1,7 @@
-//! 맵 위의 물건: 그림 패널, 주사위, 카드 덱, 타이머. 그리기와 편집기, 맵 편집 메뉴.
-use crate::{assets::{Assets, Img}, ink::tag, library::Slot, table::Table, theme::*};
+//! 맵 위의 물건: 그림 패널, 주사위, 카드 덱, 타이머, 글, 핀. 그리기와 설정 창.
+use crate::{assets::{Assets, Img}, ink::tag, library::Slot, table::Table, text, theme::*};
 use eframe::egui::*;
-use rt_core::{prop::*, table::{AssetHash, ItemId, Player, Pt}};
+use rt_core::{prop::{Prop, PropAct, PropKind, Shelf, DICE, NO_ASSET}, table::{AssetHash, Layer, Player, Pt}};
 use rt_net::proto::ClientMsg;
 use std::time::{Duration, Instant};
 
@@ -42,10 +42,23 @@ pub fn title_of(x: &Prop) -> String {
         PropKind::Dice { sides, .. } => format!("d{sides}"),
         PropKind::Deck { .. } => "카드 덱".into(),
         PropKind::Timer { .. } => "타이머".into(),
+        PropKind::Text(t) => first_line(&t.text).unwrap_or("글".into()),
+        PropKind::Pin { text, .. } => first_line(text).unwrap_or("핀".into()),
     }
 }
-/// 장면에 속한 그림은 토큰처럼 시야에 가려진다.
-pub fn under_fog(x: &Prop) -> bool { x.order < 0 || (x.page.is_some() && matches!(x.kind, PropKind::Image { deck: None, .. })) }
+fn first_line(s: &str) -> Option<String> { s.lines().map(str::trim).find(|l| !l.is_empty()).map(|l| l.chars().take(24).collect()) }
+pub fn icon_of(x: &Prop) -> Icon {
+    match x.kind {
+        PropKind::Image { deck: Some(_), .. } | PropKind::Deck { .. } => Icon::Cards,
+        PropKind::Image { .. } => Icon::Image,
+        PropKind::Dice { .. } => Icon::DicePlus,
+        PropKind::Timer { .. } => Icon::Clock,
+        PropKind::Text(_) => Icon::Text,
+        PropKind::Pin { .. } => Icon::Pin,
+    }
+}
+/// 장면에 속한 그림과 글은 토큰처럼 시야에 가려진다.
+pub fn under_fog(x: &Prop) -> bool { x.layer == Layer::Map || (x.page.is_some() && matches!(x.kind, PropKind::Image { deck: None, .. } | PropKind::Text(_))) }
 
 fn face(p: &Painter, assets: &Assets, h: Option<AssetHash>, c: Pos2, size: Vec2, angle: f32, alpha: f32) {
     let r = Rect::from_center_size(c, size);
@@ -73,13 +86,26 @@ fn face(p: &Painter, assets: &Assets, h: Option<AssetHash>, c: Pos2, size: Vec2,
     }
 }
 
-/// `c`와 `zoom`은 화면에서의 중심과 배율.
-pub fn paint(p: &Painter, x: &Placed, c: Pos2, zoom: f32, assets: &Assets, near: bool, rolling: bool) {
+/// `c`와 `zoom`은 화면에서의 중심과 배율, `alpha`는 레이어를 구분하는 진하기.
+#[allow(clippy::too_many_arguments)]
+pub fn paint(p: &Painter, x: &Placed, c: Pos2, zoom: f32, assets: &Assets, near: bool, rolling: bool, alpha: f32) {
     let (q, size) = (&x.prop, Vec2::from(x.prop.size) * zoom);
     if !Rect::from_center_size(c, Vec2::splat(size.length() + 40.0)).intersects(p.clip_rect()) { return; }
-    let alpha = if q.hidden { 0.5 } else { 1.0 };
     let font = |k: f32| bold(((size.min_elem() * k / 4.0).round() * 4.0).clamp(8.0, 160.0));
     match &q.kind {
+        PropKind::Text(t) => return text::paint(p, t, c, zoom, q.angle, alpha),
+        PropKind::Pin { color, .. } => {
+            let ink = Color32::from_rgb(color[0], color[1], color[2]).gamma_multiply(alpha);
+            // 뾰족한 끝이 찍은 자리를 가리킨다.
+            let (r, tip) = (size.x * 0.4, c + vec2(0.0, size.y / 2.0));
+            let head = pos2(c.x, c.y - size.y / 2.0 + r);
+            p.add(Shape::ellipse_filled(tip, vec2(r * 0.55, r * 0.2), Color32::from_black_alpha((90.0 * alpha) as u8)));
+            p.add(Shape::convex_polygon(vec![head + vec2(-r * 0.86, r * 0.5), head + vec2(r * 0.86, r * 0.5), tip], ink, Stroke::NONE));
+            p.circle(head, r, ink, Stroke::new((r * 0.12).max(1.0), Color32::from_white_alpha((150.0 * alpha) as u8)));
+            p.circle_filled(head, r * 0.38, Color32::WHITE.gamma_multiply(alpha));
+            if near { tag(p, tip + vec2(0.0, 4.0), &title_of(q), TEXT); }
+            return;
+        }
         PropKind::Image { front, back, up, .. } => face(p, assets, if *up { Some(*front) } else { *back }, c, size, q.angle, alpha),
         PropKind::Dice { sides, value } => {
             let r = size.min_elem() / 2.0;
@@ -120,7 +146,7 @@ pub fn paint(p: &Painter, x: &Placed, c: Pos2, zoom: f32, assets: &Assets, near:
             return;
         }
     }
-    if near { tag(p, c + vec2(0.0, corners(q).iter().map(|v| (v.y - q.pos[1]) * zoom).fold(0.0, f32::max) + 6.0), &title_of(q), if q.hidden { MUTED } else { TEXT }); }
+    if near { tag(p, c + vec2(0.0, corners(q).iter().map(|v| (v.y - q.pos[1]) * zoom).fold(0.0, f32::max) + 6.0), &title_of(q), if q.hidden() { MUTED } else { TEXT }); }
 }
 
 /// 지금 할 수 있는 일들. 더블클릭하면 첫 번째 것을 한다.
@@ -131,45 +157,12 @@ pub fn actions(x: &Placed) -> Vec<(PropAct, &'static str)> {
         PropKind::Dice { .. } => vec![(PropAct::Roll, "굴리기")],
         PropKind::Deck { .. } => vec![(PropAct::Draw, "뽑기"), (PropAct::Shuffle, "섞기"), (PropAct::Flip, "뒤집기"), (PropAct::Gather, "모으기")],
         PropKind::Timer { running, .. } => vec![if *running { (PropAct::Pause, "멈춤") } else { (PropAct::Start, "시작") }, (PropAct::Reset, "초기화")],
+        PropKind::Text(_) | PropKind::Pin { .. } => vec![],
     }
-}
-
-/// 원형 아이콘과 두 줄 설명이 있는 메뉴 한 줄. 어디를 눌러도 된다.
-fn row(ui: &mut Ui, i: Icon, name: &str, about: &str) -> bool {
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, name));
-    let hot = resp.hovered() || resp.has_focus();
-    if hot { ui.painter().rect_filled(r, 3.0, EDGE); }
-    let c = r.left_center() + vec2(24.0, 0.0);
-    ui.painter().circle(c, 18.0, if hot { AMBER } else { INK }, Stroke::new(1.0_f32, if hot { AMBER } else { EDGE }));
-    icon(ui.painter(), Rect::from_center_size(c, Vec2::splat(18.0)), i, if hot { INK } else { AMBER });
-    let p = ui.painter().with_clip_rect(r);
-    p.text(r.min + vec2(52.0, 7.0), Align2::LEFT_TOP, name, bold(14.0), TEXT);
-    // 좁은 서랍에서도 설명이 잘리지 않게 글자를 줄인다.
-    let ink = if hot { TEXT } else { MUTED };
-    let lay = |s: f32| p.layout_no_wrap(about.into(), FontId::proportional(s), ink);
-    let g = lay(11.5);
-    let g = if g.size().x > r.width() - 64.0 { lay((11.5 * (r.width() - 66.0) / g.size().x * 4.0).floor() / 4.0) } else { g };
-    p.galley(r.min + vec2(52.0, 27.0), g, ink);
-    resp.clicked()
 }
 
 impl Table {
-    /// 맵 서랍 맨 위의 편집 메뉴.
-    pub fn map_menu(&mut self, ui: &mut Ui) {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        if row(ui, Icon::Image, "전경, 배경을 변경", "메인 맵의 이미지를 설정합니다.") { self.library.setup = Some(self.scene.setup()); }
-        if row(ui, Icon::ImagePlus, "스크린 패널을 추가", "항상 표시하는 이미지 오브젝트를 배치합니다.") { self.open_library(Shelf::Screen, Slot::Screen); }
-        if row(ui, Icon::MarkerPlus, "마커 패널을 추가", "장면 내에서만 표시할 이미지 오브젝트를 배치합니다.") { self.open_library(Shelf::Marker, Slot::Marker); }
-        let u = self.scene.unit;
-        if row(ui, Icon::DicePlus, "다이스 심볼을 추가", "화면에 다이스 심볼을 추가합니다.") { self.add_prop(PropKind::Dice { sides: 20, value: 20 }, String::new(), [u * 1.6, u * 1.6], true, None); }
-        if row(ui, Icon::Cards, "카드 덱을 추가", "패널을 쌓을 수 있는 덱을 추가합니다.") { self.add_prop(PropKind::Deck { cards: vec![], back: None, up: false }, String::new(), [u * 2.0, u * 2.8], true, None); }
-        if row(ui, Icon::Clock, "타이머를 표시", "남은 시간을 표시하는 타이머를 배치합니다.") { self.add_prop(PropKind::Timer { total: 300.0, left: 300.0, running: false }, String::new(), [u * 3.4, u * 1.4], false, None); }
-        ui.add_space(4.0);
-    }
-
     pub fn add_prop(&mut self, kind: PropKind, name: String, size: Pt, open: bool, at: Option<Pt>) {
-        let order = self.props.values().map(|x| x.prop.order).max().unwrap_or(0).max(0) + 1;
         // 맵이 크면 함께 키워 화면에서 비슷한 크기로 보이게 한다.
         let k = (self.scene.size[0] / 32.0).clamp(1.0, 4.0);
         let size = size.map(|s| s * k);
@@ -183,11 +176,14 @@ impl Table {
             if taken(pos) { pos = spots.into_iter().find(|p| !taken(*p)).unwrap_or([pos[0] + step * 0.5, pos[1] + step * 0.5]); }
         }
         let page = if matches!(kind, PropKind::Image { .. }) && self.library.slot == Slot::Screen { None } else { Some(self.page) };
-        self.new_prop(Prop { id: 0, page, name: name.chars().take(60).collect(), pos, size, angle: 0.0, order, locked: false, hidden: false, open, kind });
+        let edit = matches!(kind, PropKind::Deck { .. } | PropKind::Dice { .. } | PropKind::Timer { .. });
+        self.new_prop(Prop { id: 0, page, name: name.chars().take(60).collect(), pos, size, angle: 0.0, order: 0, locked: false, layer: Layer::Token, owner: String::new(), open, kind }, edit);
     }
-    pub fn new_prop(&mut self, p: Prop) {
-        self.board.want_prop = true;
-        self.send(ClientMsg::PutProp(p));
+    /// 지금 다루는 레이어의 맨 위에 놓는다. `edit`이면 놓자마자 설정 창을 연다.
+    pub fn new_prop(&mut self, p: Prop, edit: bool) {
+        let layer = self.active_layer();
+        self.board.want_prop = Some(edit);
+        self.send(ClientMsg::PutProp(Prop { layer, order: self.edge(layer, true), ..p }));
     }
 
     /// 고친 것을 화면에 먼저 반영하고 보낸다.
@@ -197,51 +193,51 @@ impl Table {
         self.send(ClientMsg::PutProp(p));
     }
 
-    /// 표시 순서를 바꾼다. `None`이면 토큰 아래로 내린다.
-    pub fn reorder(&mut self, id: ItemId, to: Option<i32>) {
-        let Some(mut p) = self.props.get(&id).map(|x| x.prop.clone()) else { return };
-        let others = self.props.values().filter(|x| x.prop.id != id).map(|x| x.prop.order);
-        p.order = match to {
-            None => others.min().unwrap_or(0).min(0) - 1,
-            Some(i32::MAX) => others.max().unwrap_or(0).max(0) + 1,
-            // 바로 위나 아래에 있는 것과 자리를 바꾼다.
-            Some(d) => {
-                let next = if d > 0 { others.filter(|o| *o >= p.order).min() } else { others.filter(|o| *o <= p.order && *o >= 0).max() };
-                match next { Some(o) => (o + d).max(0), None => p.order.max(0) }
-            }
-        };
-        self.put_prop(p);
-    }
-
-    /// 고른 물건의 편집기.
-    pub fn prop_editor(&mut self, ui: &mut Ui, me: &Player) {
-        let Some(x) = self.board.prop.and_then(|i| self.props.get(&i)).filter(|_| me.gm).cloned() else { return };
+    /// 물건의 설정 창. 고치는 대로 바로 반영된다.
+    pub fn prop_window(&mut self, ctx: &Context, me: &Player) {
+        let Some(x) = self.prop_win.and_then(|i| self.props.get(&i)).filter(|x| x.prop.mine(me)).cloned() else { self.prop_win = None; return };
         let (old, id) = (x.prop.clone(), x.prop.id);
         let mut p = old.clone();
-        section(ui, "선택한 오브젝트");
-        ui.push_id(("prop", id), |ui| {
-            let hint = title_of(&Prop { name: String::new(), ..p.clone() }).to_string();
-            field(ui, "이름", &mut p.name, &hint, false);
-            ui.horizontal(|ui| {
-                let u = self.scene.unit;
-                for (v, l) in p.size.iter_mut().zip(["폭 ", "높이 "]) {
-                    let mut c = *v / u;
-                    if ui.add(DragValue::new(&mut c).range(0.1..=200.0).speed(0.05).max_decimals(2).prefix(l)).changed() { *v = (c * u).clamp(4.0, 20_000.0); }
-                }
-                ui.add(DragValue::new(&mut p.angle).speed(1.0).max_decimals(0).suffix("°").prefix("회전 "));
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label(muted("순서"));
-                for (n, to) in [("맨 앞", Some(i32::MAX)), ("앞으로", Some(1)), ("뒤로", Some(-1)), ("토큰 아래", None)] { if ui.small_button(n).clicked() { self.reorder(id, to); p.order = self.props[&id].prop.order; } }
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut p.locked, "잠금").on_hover_text("끌어도 움직이지 않습니다. 오른쪽 클릭으로 풉니다.");
-                ui.checkbox(&mut p.hidden, "숨김").on_hover_text("GM에게만 보입니다");
-                ui.checkbox(&mut p.open, "플레이어도 사용").on_hover_text("플레이어가 옮기고, 굴리고, 뽑고, 뒤집을 수 있습니다");
+        let mut open = true;
+        let at = self.board.free();
+        Window::new("오브젝트 설정").id(Id::new("prop_settings")).open(&mut open).collapsible(false).resizable(false).default_pos(at.right_top() + vec2(-330.0, 16.0)).show(ctx, |ui| {
+            ui.set_width(290.0);
+            ui.push_id(id, |ui| self.prop_editor(ui, &x, &mut p, me));
+        });
+        if p != old && self.prop_win.is_some() {
+            if let (PropKind::Timer { total, left, running }, PropKind::Timer { total: t, .. }) = (&mut p.kind, &old.kind) { if total != t { (*left, *running) = (*total, false); } }
+            self.put_prop(p);
+        }
+        if !open { self.prop_win = None; }
+    }
+
+    fn prop_editor(&mut self, ui: &mut Ui, x: &Placed, p: &mut Prop, me: &Player) {
+            let (old, id) = (x.prop.clone(), x.prop.id);
+            if !matches!(p.kind, PropKind::Text(_) | PropKind::Pin { .. }) {
+                let hint = title_of(&Prop { name: String::new(), ..p.clone() });
+                field(ui, "이름", &mut p.name, &hint, false);
+                ui.horizontal(|ui| {
+                    let u = self.scene.unit;
+                    for (v, l) in p.size.iter_mut().zip(["폭 ", "높이 "]) {
+                        let mut c = *v / u;
+                        if ui.add(DragValue::new(&mut c).range(0.1..=200.0).speed(0.05).max_decimals(2).prefix(l)).changed() { *v = (c * u).clamp(4.0, 20_000.0); }
+                    }
+                    ui.add(DragValue::new(&mut p.angle).speed(1.0).max_decimals(0).suffix("°").prefix("회전 "));
+                });
+            }
+            if me.gm {
+                switch(ui, &mut p.locked, "위치 고정", "끌어도 움직이지 않습니다. 오른쪽 클릭으로 풉니다.");
+                if !matches!(p.kind, PropKind::Text(_) | PropKind::Pin { .. }) { switch(ui, &mut p.open, "플레이어도 사용", "플레이어가 옮기고, 굴리고, 뽑고, 뒤집을 수 있습니다"); }
                 let mut all = p.page.is_none();
-                if ui.checkbox(&mut all, "모든 페이지에 표시").changed() { p.page = (!all).then_some(self.page); }
-            });
+                if switch(ui, &mut all, "모든 페이지에 표시", "") { p.page = (!all).then_some(self.page); }
+            }
             match &mut p.kind {
+                PropKind::Text(_) => { if ui.button("글 고치기").clicked() { self.board.rewrite(&old, me); } }
+                PropKind::Pin { color, text } => {
+                    ui.horizontal(|ui| { ui.label(muted("색")); ui.color_edit_button_srgb(color); });
+                    ui.label(muted("마우스를 올리면 보이는 글"));
+                    ui.add(TextEdit::multiline(text).desired_rows(3).desired_width(f32::INFINITY).char_limit(500));
+                }
                 PropKind::Image { up, back, .. } => {
                     ui.horizontal(|ui| {
                         if ui.button("앞면 그림").clicked() { self.open_library(if old.page.is_none() { Shelf::Screen } else { Shelf::Marker }, Slot::CardFront(id)); }
@@ -286,41 +282,8 @@ impl Table {
                 }
             }
             ui.horizontal_wrapped(|ui| {
-                for (a, n) in actions(&x) { if ui.button(n).clicked() { self.send(ClientMsg::ActProp(id, a)); } }
-                if ui.button("복제").clicked() { self.copy_prop(id); }
-                if danger(ui, "삭제").clicked() { self.send(ClientMsg::RemoveProp(id)); }
+                for (a, n) in actions(x) { if ui.button(n).clicked() { self.send(ClientMsg::ActProp(id, a)); } }
+                if danger(ui, "삭제").clicked() { self.send(ClientMsg::RemoveProp(id)); self.prop_win = None; }
             });
-        });
-        if p != old {
-            if let (PropKind::Timer { total, left, running }, PropKind::Timer { total: t, .. }) = (&mut p.kind, &old.kind) { if total != t { (*left, *running) = (*total, false); } }
-            self.put_prop(p);
-        }
-    }
-
-    pub fn copy_prop(&mut self, id: ItemId) {
-        let Some(x) = self.props.get(&id) else { return };
-        let k = self.scene.unit * 0.5;
-        let mut p = Prop { id: 0, locked: false, pos: [x.prop.pos[0] + k, x.prop.pos[1] + k], order: x.prop.order.max(0) + 1, ..x.prop.clone() };
-        if let PropKind::Timer { total, left, running } = &mut p.kind { (*left, *running) = (*total, false); }
-        self.new_prop(p);
-    }
-
-    /// 이 페이지에서 보이는 물건들의 목록.
-    pub fn prop_list(&mut self, ui: &mut Ui) {
-        if self.props.is_empty() { return; }
-        section(ui, "오브젝트");
-        let mut list: Vec<Prop> = self.props.values().map(|x| x.prop.clone()).collect();
-        list.sort_by_key(|p| (-p.order, p.id));
-        for p in list {
-            ui.horizontal(|ui| {
-                let i = match p.kind { PropKind::Image { deck: Some(_), .. } | PropKind::Deck { .. } => Icon::Cards, PropKind::Image { .. } => Icon::Image, PropKind::Dice { .. } => Icon::DicePlus, PropKind::Timer { .. } => Icon::Clock };
-                let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                icon(ui.painter(), r, i, MUTED);
-                if ui.add(SelectableLabel::new(self.board.prop == Some(p.id), title_of(&p))).clicked() { self.board.pick_prop(p.id); self.board.look_at(p.pos); }
-                if p.page.is_none() { ui.label(muted("모든 페이지")); }
-                if p.hidden { ui.label(muted("숨김")); }
-                if p.locked { let (r, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover()); icon(ui.painter(), r, Icon::Lock, MUTED); }
-            });
-        }
     }
 }

@@ -1,9 +1,9 @@
 //! 접속한 뒤의 테이블 화면: 상태를 받아 적용하고 창들을 배치한다.
-use crate::{assets::{kind, Assets, Data, Img, Kind, Out, Picked, Purpose}, board::{Ask, Board}, chat, dice3d::Throw, docs::Docs, library::Library, mixer::Mixing, pages::page_name, props::Placed, side::Side, sound::{Cmd, Sound}, theme::*};
+use crate::{assets::{kind, Assets, Data, Img, Kind, Out, Picked, Purpose}, board::{Ask, Board, Held, Tool}, chat, dice3d::Throw, docs::Docs, library::Library, menu::{Clip, Transform}, mixer::Mixing, pages::page_name, props::Placed, session::Session, side::Side, sound::{Cmd, Sound}, theme::*, token::TokenWin};
 use eframe::egui::{self, *};
-use rt_core::{campaign::Track, prop::{Picture, Shelf}, sheet::Sheet, table::{AssetHash, Control, ItemId, MapImage, Player, Scene, Token}, tracker::Tracker};
-use rt_net::{client::{Client, Event, Login}, proto::*, server::{lan_ip, Host, Invite}};
-use std::{collections::{BTreeMap, HashMap, HashSet}, path::PathBuf, sync::Arc, time::{Duration, Instant}};
+use rt_core::{campaign::Track, prop::{Picture, Prop, PropKind, Shelf}, room::{RoomVar, Rules}, sheet::Sheet, table::{AssetHash, ItemId, Layer, MapImage, Player, Scene, Token}, tracker::Tracker};
+use rt_net::{client::{Client, Event, Login, Route}, proto::*, server::Host};
+use std::{collections::{BTreeMap, HashMap, HashSet, VecDeque}, path::PathBuf, sync::Arc, time::{Duration, Instant}};
 
 pub enum Next { Stay, Leave(Option<String>) }
 
@@ -13,19 +13,27 @@ const TOKEN_COLORS: [[u8; 3]; 6] = [[201, 74, 48], [62, 124, 177], [221, 170, 60
 /// 이 PC에만 남는 취향.
 #[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
-pub struct Prefs { pub music: f32, pub effect: f32, pub dice_3d: bool, pub weather: bool, /** 채팅 창을 펼쳐 두는가 */ pub chat: bool, /** 판 위에 뜨는 것들의 진하기 */ pub glass: f32 }
-impl Default for Prefs { fn default() -> Self { Prefs { music: 0.6, effect: 0.8, dice_3d: true, weather: true, chat: true, glass: 0.8 } } }
+pub struct Prefs {
+    pub music: f32, pub effect: f32, /** 주사위 소리의 음량과 끄기 */ pub dice: f32, pub dice_mute: bool, pub dice_3d: bool, pub weather: bool,
+    /** 채팅 창을 펼쳐 두는가 */ pub chat: bool, /** 왼쪽 도구창을 펼쳐 두는가 */ pub tools: bool,
+    /** 판 위에 뜨는 것들의 진하기 */ pub glass: f32, /** 에셋 라이브러리 배경의 불투명도 */ pub shelf: f32,
+}
+impl Default for Prefs { fn default() -> Self { Prefs { music: 0.6, effect: 0.8, dice: 0.7, dice_mute: false, dice_3d: true, weather: true, chat: true, tools: true, glass: 0.8, shelf: 1.0 } } }
+impl Prefs { pub fn volume(&self) -> Cmd { Cmd::Volume { music: self.music, effect: self.effect, dice: if self.dice_mute { 0.0 } else { self.dice } } } }
 
 pub struct Hosting { pub host: Host, pub local_only: bool, pub file: Option<PathBuf> }
 
 pub struct Table {
     pub client: Client,
     pub hosting: Option<Hosting>,
-    login: Login,
-    /// 참가자에게 알려 줄 주소.
-    address: Option<String>,
+    pub login: Login,
     me: Option<Player>,
-    room: String,
+    pub room: String,
+    pub rules: Rules,
+    /// 내가 볼 수 있는 룸 변수.
+    pub vars: Vec<RoomVar>,
+    /// 내가 쓸 수 있는 공용 에셋.
+    pub pictures: BTreeMap<ItemId, Picture>,
     pub players: Vec<Player>,
     /// 내가 보고 있는 페이지.
     pub page: ItemId,
@@ -46,36 +54,40 @@ pub struct Table {
     /// 이번 프레임을 시작할 때 작은 메뉴가 펼쳐져 있었는가.
     popup: bool,
     cut_in: Option<(AssetHash, Option<Instant>)>,
-    latency: Option<Duration>,
+    latency: Latency,
+    /// 연결이 끊겨 다시 연결하는 중이면 끊긴 때.
+    lost: Option<Instant>,
     pub assets: Assets,
     pub sound: Sound,
     sounds: HashMap<AssetHash, Option<Arc<Vec<u8>>>>,
     pub board: Board,
     pub side: Side,
     pub docs: Docs,
+    pub session: Session,
+    pub clip: Option<Clip>,
+    pub transform: Option<Transform>,
+    pub token_win: Option<TokenWin>,
+    /// 설정 창을 열어 둔 물건.
+    pub prop_win: Option<ItemId>,
     pub chat: chat::Chat,
     pub throws: Vec<(u64, Throw)>,
     pub prefs: Prefs,
     dropped: Vec<PathBuf>,
     toasts: Vec<(String, Instant)>,
-    confirm_leave: Option<Exit>,
+    pub confirm_leave: Option<Exit>,
     closed: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Exit { ToLobby, Quit }
+pub enum Exit { ToLobby, Quit }
 
 impl Table {
     pub fn new(client: Client, hosting: Option<Hosting>, login: Login, prefs: Prefs) -> Self {
-        let address = hosting.as_ref().filter(|h| !h.local_only).map(|h| match lan_ip() {
-            Some(ip) => format!("{ip}:{}", h.host.port),
-            None => format!("127.0.0.1:{}", h.host.port),
-        });
         let sound = Sound::default();
-        sound.send(Cmd::Volume { music: prefs.music, effect: prefs.effect });
+        sound.send(prefs.volume());
         Table {
-            client, hosting, login, address, me: None, room: String::new(), players: vec![], page: 0, scene: Scene::default(), props: BTreeMap::new(), library: Library::default(), sheets: vec![], tracker: Tracker::default(), gm: GmView::default(),
-            log: vec![], playing: vec![], mixing: None, history: Default::default(), setup_edit: None, popup: false, cut_in: None, latency: None, assets: Assets::default(), sound, sounds: HashMap::new(), board: Board::default(), side: Side::default(), docs: Docs::default(),
+            client, hosting, login, me: None, room: String::new(), rules: Rules::default(), vars: vec![], pictures: BTreeMap::new(), players: vec![], page: 0, scene: Scene::default(), props: BTreeMap::new(), library: Library::default(), sheets: vec![], tracker: Tracker::default(), gm: GmView::default(),
+            log: vec![], playing: vec![], mixing: None, history: Default::default(), setup_edit: None, popup: false, cut_in: None, latency: Latency::default(), lost: None, assets: Assets::default(), sound, sounds: HashMap::new(), board: Board::default(), side: Side::default(), docs: Docs::default(), session: Session::default(), clip: None, transform: None, token_win: None, prop_win: None,
             chat: Default::default(), throws: vec![], prefs, dropped: vec![], toasts: vec![], confirm_leave: None, closed: None,
         }
     }
@@ -92,38 +104,47 @@ impl Table {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.confirm_leave = Some(Exit::Quit);
         }
-        self.popup = ctx.memory(|m| m.any_popup_open()) || ctx.is_context_menu_open();
+        self.popup = ctx.memory(|m| m.any_popup_open()) || ctx.is_context_menu_open() || ctx.data_mut(|d| d.remove_temp::<bool>(menu_open())).unwrap_or(false);
         set_glass(ctx, self.prefs.glass);
         self.flush_mix(ctx);
         self.shortcuts(ctx, &me);
         // 판을 화면 전체에 먼저 그리고 나머지를 그 위에 띄운다.
         CentralPanel::default().frame(Frame::none().fill(FIELD)).show(ctx, |ui| self.show_board(ui, &me));
-        self.top_bar(ctx, &me, &mut next);
-        SidePanel::left("menu").resizable(false).show_separator_line(false).exact_width(104.0).frame(Frame::none().inner_margin(Margin { left: 10.0, right: 4.0, top: 4.0, bottom: 10.0 })).show(ctx, |ui| self.show_menu(ui, &me));
-        if ctx.input(|i| i.key_pressed(Key::F8)) { self.prefs.chat = !self.prefs.chat; }
+        self.header(ctx, &me);
+        if self.prefs.tools {
+            SidePanel::left("tools").resizable(false).show_separator_line(false).exact_width(62.0).frame(Frame::none().fill(glass(PANEL)).inner_margin(Margin::symmetric(5.0, 5.0))).show(ctx, |ui| {
+                let r = ui.max_rect().expand(5.0);
+                block(ui, r, "tools_back");
+                let mut open = true;
+                self.board.tool_panel(ui, &self.scene, &me, self.rules, &mut open);
+                self.prefs.tools = open;
+            });
+        }
         if self.prefs.chat {
             self.chat.unread = 0;
             SidePanel::right("chat").resizable(true).show_separator_line(false).default_width(310.0).width_range(290.0..=480.0).frame(panel()).show(ctx, |ui| {
                 shield(ui, "chat_back");
-                ui.horizontal(|ui| {
-                    title(ui, "채팅");
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| if ui.button("접기 F8").on_hover_text("채팅을 접어 맵을 넓게 봅니다").clicked() { self.prefs.chat = false; });
-                });
+                title(ui, "채팅");
                 self.party(ui, &me);
                 self.show_chat(ui, &me);
-            });
-        } else {
-            SidePanel::right("chat_closed").resizable(false).show_separator_line(false).exact_width(74.0).frame(Frame::none().inner_margin(6.0)).show(ctx, |ui| {
-                let n = self.chat.unread;
-                if menu_tile(ui, vec2(60.0, 72.0), "채팅", &if n > 0 { format!("새 글 {n}") } else { "F8".into() }, n > 0).clicked() { self.prefs.chat = true; }
             });
         }
         if self.drawer_open() {
             SidePanel::left("drawer").resizable(true).show_separator_line(false).default_width(330.0).width_range(300.0..=440.0).frame(panel()).show(ctx, |ui| { shield(ui, "drawer_back"); self.show_side(ui, &me) });
         }
         self.board.set_free(ctx.available_rect());
+        if !self.prefs.tools {
+            // 접은 도구창은 자리를 차지하지 않고, 펼치는 손잡이만 판 위에 남긴다.
+            Area::new("tools_closed".into()).order(Order::Middle).fixed_pos(ctx.available_rect().left_top() + vec2(4.0, 4.0)).show(ctx, |ui| if key_button(ui, vec2(24.0, 40.0), Icon::Right, "도구창 펼치기", "", "F10으로 접고 펼칩니다", false).clicked() { self.prefs.tools = true; });
+        }
         self.show_docs(ctx, &me);
-        if me.gm { self.show_setup(ctx); self.show_library(ctx); }
+        if me.gm { self.show_setup(ctx); }
+        self.show_library(ctx, &me);
+        self.token_window(ctx, &me);
+        self.prop_window(ctx, &me);
+        self.transform_window(ctx);
+        self.session_windows(ctx, &me);
+        self.confirm(ctx);
         if ctx.memory(|m| m.focused().is_none()) {
             if ctx.input(|i| i.key_pressed(Key::Delete)) { self.delete_picked(&me); }
             // 펼친 작은 메뉴가 있었으면 ESC는 그것만 닫는다.
@@ -132,20 +153,32 @@ impl Table {
         self.drop_dialog(ctx);
         self.leave_dialog(ctx, &mut next);
         self.closed_dialog(ctx, &mut next);
+        self.lost_dialog(ctx, &mut next);
         self.show_toasts(ctx);
         next
     }
 
+    /// 판에서 고른 것.
+    fn picked(&self) -> Option<Held> {
+        let b = &self.board;
+        b.selected.map(Held::Token).or(b.prop.map(Held::Prop)).or(b.light.map(Held::Light)).or(b.picked_drawing().map(Held::Drawing))
+    }
     fn delete_picked(&mut self, me: &Player) {
-        if let Some(id) = self.board.picked_drawing() { self.send(ClientMsg::Erase(id)); }
-        if !me.gm { return; }
-        if let Some(id) = self.board.selected { self.send(ClientMsg::RemoveToken(id)); }
-        if let Some(id) = self.board.light { self.send(ClientMsg::RemoveLight(id)); }
-        if let Some(id) = self.board.prop { self.send(ClientMsg::RemoveProp(id)); }
+        let Some(h) = self.picked() else { return };
+        let (own, locked) = match h {
+            Held::Token(i) => (me.gm, self.scene.tokens.get(&i).is_some_and(|t| t.locked)),
+            Held::Prop(i) => self.props.get(&i).map_or((false, false), |x| (x.prop.mine(me), x.prop.locked)),
+            Held::Light(_) => (me.gm, false),
+            _ => (true, false),
+        };
+        if locked { return self.toast("위치를 고정해 두었습니다. 오른쪽 클릭 메뉴에서 풀 수 있습니다.".into()); }
+        if own { self.remove(h); }
     }
 
-    /// 위에 떠 있는 것부터 하나씩 닫는다.
     fn escape(&mut self) {
+        // 고친 내용을 실수로 날리지 않게, 버리는 것은 창의 "취소"로만 한다.
+        if !self.session.is_open() && self.token_win.as_ref().is_some_and(|w| w.dirty()) { self.toast("저장하지 않은 변경이 있습니다. 버리려면 취소를 누르세요".into()); return; }
+        if self.session.close() || self.token_win.take().is_some() || self.prop_win.take().is_some() || self.transform.take().is_some() { return; }
         if std::mem::take(&mut self.library.open) || self.library.setup.take().is_some() || self.board.cancel() { return; }
         self.close_drawer();
     }
@@ -158,19 +191,17 @@ impl Table {
 
     fn show_board(&mut self, ui: &mut Ui, me: &Player) {
         self.board.effects = self.prefs.weather;
-        let acts = self.board.show(ui, &self.scene, &self.props, &self.assets, &self.tracker, me);
+        let (acts, resp) = self.board.show(ui, &self.scene, &self.props, &self.assets, &self.tracker, me);
         self.act(acts);
+        // 벽을 그릴 때의 오른쪽 클릭은 이어 그리기를 끝낸다.
+        if !matches!(self.board.tool, Tool::Wall | Tool::Door | Tool::Window) { resp.context_menu(|ui| self.board_menu(ui, me)); }
         match self.board.ask.take() {
             Some(Ask::Edit(id)) => self.open_token(id),
-            Some(Ask::Fight(id)) => self.fight(id),
-            Some(Ask::NewToken(p)) => self.add_token(format!("토큰 {}", self.scene.tokens.len() + 1), p, None),
             Some(Ask::EditProp(id)) => self.open_prop(id),
-            Some(Ask::CopyProp(id)) => self.copy_prop(id),
-            Some(Ask::Reorder(id, to)) => self.reorder(id, to),
             Some(Ask::Put(p)) => self.put_prop(p),
+            Some(Ask::NewText(text, pos, size)) => self.new_prop(Prop { id: 0, page: Some(self.page), name: String::new(), pos, size, angle: 0.0, order: 0, locked: false, layer: Layer::Token, owner: String::new(), open: false, kind: PropKind::Text(text) }, false),
             Some(Ask::NextTurn) => self.next_turn(),
-            Some(Ask::Undo) => self.send(ClientMsg::Undo),
-            Some(Ask::Redo) => self.send(ClientMsg::Redo),
+            Some(Ask::Note(s)) => self.toast(s),
             None => {}
         }
         if self.board.moving { ui.ctx().request_repaint(); }
@@ -201,22 +232,27 @@ impl Table {
         ui.ctx().request_repaint();
     }
 
+    pub fn is_gm(&self) -> bool { self.me.as_ref().is_some_and(|m| m.gm) }
     pub fn my_name(&self) -> Option<String> { self.me.as_ref().map(|m| m.name.clone()) }
 
     /// 글자를 치거나 대화 상자가 떠 있을 때는 단축키가 끼어들지 않는다.
     fn shortcuts(&mut self, ctx: &egui::Context, me: &Player) {
         self.board.moving = false;
-        if ctx.wants_keyboard_input() || self.confirm_leave.is_some() || !self.dropped.is_empty() || self.asking() || self.closed.is_some() { return; }
-        // 글자를 칠 때의 Ctrl+Z는 입력 칸이 쓴다.
-        if me.gm {
-            let hit = |m, k| ctx.input_mut(|i| i.consume_key(m, k));
-            let redo = hit(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || hit(Modifiers::COMMAND, Key::D) || hit(Modifiers::COMMAND, Key::Y);
-            // Ctrl을 먼저 떼도 D가 화면을 밀지 않게 한다.
-            if redo { self.board.pan_lock = true; }
-            if redo { self.send(ClientMsg::Redo); } else if hit(Modifiers::COMMAND, Key::Z) { self.send(ClientMsg::Undo); }
+        if ctx.wants_keyboard_input() || self.confirm_leave.is_some() || !self.dropped.is_empty() || self.asking() || self.closed.is_some() || self.lost.is_some() { return; }
+        let hit = |m, k| ctx.input_mut(|i| i.consume_key(m, k));
+        let redo = hit(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || hit(Modifiers::COMMAND, Key::D) || hit(Modifiers::COMMAND, Key::Y);
+        // Ctrl을 먼저 떼도 D가 화면을 밀지 않게 한다.
+        if redo { self.board.pan_lock = true; }
+        if redo { self.send(ClientMsg::Redo); } else if hit(Modifiers::COMMAND, Key::Z) { self.send(ClientMsg::Undo); }
+        // 창은 Ctrl+C와 Ctrl+V를 글쇠가 아니라 복사, 붙여넣기로 알려 준다.
+        let has = |f: fn(&egui::Event) -> bool| ctx.input(|i| i.events.iter().any(f));
+        if has(|e| matches!(e, egui::Event::Copy)) || hit(Modifiers::COMMAND, Key::C) { if let Some(h) = self.picked() { self.copy(ctx, h, me); } }
+        if has(|e| matches!(e, egui::Event::Paste(_))) || hit(Modifiers::COMMAND, Key::V) {
+            let at = ctx.input(|i| i.pointer.latest_pos()).filter(|p| self.board.free().contains(*p)).map_or(self.board.middle().into(), |p| self.board.map_at(p));
+            self.paste(at, me);
         }
         if ctx.input(|i| i.modifiers.any()) { return; }
-        let acts = ctx.input(|i| self.board.keys(i, &self.scene, me));
+        let acts = ctx.input(|i| self.board.keys(i, &self.scene, me, self.rules));
         self.act(acts);
         let (enter, r, n) = ctx.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::R), i.key_pressed(Key::N)));
         if enter { (self.chat.focus, self.prefs.chat) = (true, true); }
@@ -235,8 +271,6 @@ impl Table {
             // 내가 움직인 것은 호스트의 응답을 기다리지 않고 바로 반영한다.
             match &m {
                 ClientMsg::MoveToken { id, pos, .. } => if let Some(t) = self.scene.tokens.get_mut(id) { t.pos = *pos; self.board.touch(); },
-                // 열려 있는 속성 창이 옛 값을 다시 보내 숨김을 풀지 않게 한다.
-                ClientMsg::PutToken(t) => self.side.set_token(t),
                 ClientMsg::MoveProp { id, pos, .. } => if let Some(x) = self.props.get_mut(id) { x.prop.pos = *pos; },
                 ClientMsg::Draw(id, d) if *id != 0 => { self.scene.drawings.insert(*id, d.clone()); }
                 ClientMsg::PutLight(id, l) if *id != 0 => { self.scene.lights.insert(*id, *l); self.board.touch(); }
@@ -249,10 +283,11 @@ impl Table {
     fn receive(&mut self, ctx: &egui::Context) {
         while let Ok(e) = self.client.events.try_recv() {
             match e {
-                Event::Latency(d) => self.latency = Some(d),
+                Event::Latency(d, r) => self.latency.add(d, r),
+                Event::Lost => { self.lost = Some(Instant::now()); self.latency = Latency::default(); }
                 Event::AssetProgress(h, p) => self.assets.progress(h, p),
                 Event::Asset(h, b) => { self.assets.keep(h, &b); self.got_bytes(ctx, h, b); }
-                Event::Closed(why) => self.closed = Some(why),
+                Event::Closed(why) => (self.closed, self.lost) = (Some(why), None),
                 Event::Msg(m) => self.apply(ctx, m),
             }
         }
@@ -319,18 +354,25 @@ impl Table {
         // 되돌렸을 때는 보고 있던 자리를 지킨다.
         if same { self.board.touch(); self.board.unpick(); } else { self.board.new_scene(); }
         self.set_props(v.props);
-        (self.sheets, self.tracker, self.log) = (v.sheets, v.tracker, v.log);
+        (self.sheets, self.tracker, self.log, self.vars) = (v.sheets, v.tracker, v.log, v.vars);
         self.docs.handouts = v.handouts.into_iter().map(|h| (h.id, h)).collect();
         self.gm = v.gm.unwrap_or_default();
-        self.side.reset();
+        self.close_windows();
         self.set_playing(ctx, v.playing);
+    }
+
+    /// 다른 페이지로 가면 앞 페이지의 것을 고치던 창은 닫는다.
+    fn close_windows(&mut self) {
+        self.side.reset();
+        (self.token_win, self.prop_win, self.transform) = (None, None, None);
     }
 
     fn apply(&mut self, ctx: &egui::Context, m: ServerMsg) {
         let gm = self.me.as_ref().is_some_and(|m| m.gm);
         let s = &mut self.scene;
         match m {
-            ServerMsg::Welcome { you, room, players, view } => {
+            ServerMsg::Welcome { you, room, players, view, .. } => {
+                if self.lost.take().is_some() { self.toast("다시 연결되었습니다".into()); }
                 self.me = players.iter().find(|p| p.id == you).cloned();
                 (self.room, self.players) = (room, players);
                 self.set_view(ctx, *view);
@@ -340,11 +382,14 @@ impl Table {
             ServerMsg::History { undo, redo } => self.history = (undo, redo),
             ServerMsg::Players(p) => self.players = p,
             ServerMsg::Chat(e) => {
-                if let (ChatBody::Roll { roll, seed, .. }, true) = (&e.body, self.prefs.dice_3d) {
+                if let ChatBody::Roll { roll, seed, .. } = &e.body {
+                    // 새로 굴리면 앞의 주사위와 그 소리는 누가 굴렸든 치운다. 결과는 채팅에 남아 있다.
+                    self.throws.clear();
+                    self.sound.send(Cmd::Dice(None));
                     let color = if e.gm { Color32::from_rgb(196, 58, 40) } else { Color32::from_rgb(48, 128, 98) };
-                    if let Some(t) = Throw::new(&roll.dice, *seed, color) {
+                    if let Some(t) = self.prefs.dice_3d.then(|| Throw::new(&roll.dice, *seed, color)).flatten() {
+                        self.sound.send(Cmd::Dice(Some(t.sound.clone())));
                         self.throws.push((*seed, t));
-                        if self.throws.len() > 3 { self.throws.remove(0); }
                     }
                 }
                 if !self.prefs.chat { self.chat.unread += 1; }
@@ -355,8 +400,9 @@ impl Table {
             ServerMsg::TokenMoved { id, pos } => if let Some(t) = s.tokens.get_mut(&id) { t.pos = pos; self.board.touch() },
             ServerMsg::TokenSet(t) => {
                 let id = t.id;
+                let layer = t.layer;
                 // 방금 놓은 토큰을 바로 고칠 수 있게 골라 둔다.
-                if s.tokens.insert(id, t).is_none() && gm { self.board.pick_token(id); }
+                if s.tokens.insert(id, t).is_none() && gm && layer == self.board.layer { self.board.pick_token(id); }
                 self.board.touch();
             }
             ServerMsg::TokenRemoved(id) => {
@@ -376,7 +422,9 @@ impl Table {
             ServerMsg::Wall(id, w) => { put(&mut s.walls, id, w); self.board.touch() }
             ServerMsg::Light(id, l) => {
                 // 끌고 있는 조명은 내 화면이 더 새롭다.
+                let new = l.is_some() && !s.lights.contains_key(&id);
                 if !(gm && l.is_some() && self.board.light == Some(id)) { put(&mut s.lights, id, l); }
+                if new && gm && self.board.tool == Tool::Light { self.board.unpick(); self.board.light = Some(id); }
                 self.board.touch()
             }
             ServerMsg::Drawing(id, d) => put(&mut s.drawings, id, d),
@@ -384,24 +432,29 @@ impl Table {
             ServerMsg::Prop(id, Some(mut p)) => {
                 // 내가 고치고 있는 것은 내 화면이 더 새롭다. 덱의 카드와 타이머는 호스트의 것을 따른다.
                 if let (Some(x), Some((i, t))) = (self.props.get(&id), self.board.prop_edit) {
-                    if gm && i == id && t.elapsed() < Duration::from_millis(500) { let kind = std::mem::replace(&mut p, x.prop.clone()).kind; if !matches!(kind, rt_core::prop::PropKind::Image { .. } | rt_core::prop::PropKind::Dice { .. }) { p.kind = kind; } }
+                    if i == id && t.elapsed() < Duration::from_millis(500) { let kind = std::mem::replace(&mut p, x.prop.clone()).kind; if matches!(kind, PropKind::Deck { .. } | PropKind::Timer { .. }) { p.kind = kind; } }
                 }
+                let mine = self.me.as_ref().is_some_and(|m| p.mine(m)) && p.layer == self.active_layer();
                 let new = self.props.insert(id, Placed { prop: p, since: Instant::now() }).is_none();
-                if new && std::mem::take(&mut self.board.want_prop) { self.open_prop(id); }
+                if new && mine { match self.board.want_prop.take() { Some(true) => self.open_prop(id), Some(false) => self.board.pick_prop(id), None => {} } }
             }
             ServerMsg::CutIn(h) => self.cut_in = Some((h, None)),
-            ServerMsg::MapPing { by, pos } => self.board.ping(by, pos),
+            ServerMsg::MapPing { by, pos, focus } => self.board.ping(by, pos, focus),
+            ServerMsg::Room { name, rules } => (self.room, self.rules) = (name, rules),
+            ServerMsg::Vars(v) => self.set_vars(v),
+            ServerMsg::Library(v) => self.pictures = v.into_iter().map(|p| (p.id, p)).collect(),
+            ServerMsg::Picture(id, p) => put(&mut self.pictures, id, p),
             ServerMsg::Page { id, scene, props } => {
                 (self.page, *s) = (id, *scene);
                 self.set_props(props);
                 self.board.new_scene();
-                self.side.reset();
+                self.close_windows();
                 self.library.setup = None;
                 if gm { let n = page_name(&self.scene.name).to_string(); self.toast(format!("페이지 이동: {n}")); }
             }
             ServerMsg::Sheet(n) => match self.sheets.iter_mut().find(|x| x.id == n.id) {
                 Some(x) => if !self.docs.typing_in(n.id) { *x = n } else { self.docs.later.insert(n.id, n); },
-                None => { if n.control == Control::Player(self.me.as_ref().map(|m| m.name.clone()).unwrap_or_default()) || self.docs.expect_new { self.docs.open_sheet(n.id); self.docs.expect_new = false; } self.sheets.push(n); }
+                None => { if self.me.as_ref().is_some_and(|m| n.control.names().contains(&m.name)) || self.docs.expect_new { self.docs.open_sheet(n.id); self.docs.expect_new = false; } self.sheets.push(n); }
             },
             ServerMsg::SheetRemoved(id) => { self.sheets.retain(|x| x.id != id); self.docs.later.remove(&id); }
             ServerMsg::Tracker(t) => self.tracker = t,
@@ -409,7 +462,7 @@ impl Table {
             ServerMsg::HandoutRemoved(id) => { self.docs.handouts.remove(&id); }
             ServerMsg::Sound(v) => self.set_playing(ctx, v),
             ServerMsg::Preload(v) => for h in v { self.sound_bytes(ctx, h); },
-            ServerMsg::Challenge { .. } | ServerMsg::Reject(_) | ServerMsg::Heartbeat(_) => {}
+            ServerMsg::Challenge { .. } | ServerMsg::Reject(_) => {}
         }
     }
 
@@ -425,15 +478,18 @@ impl Table {
                 let asset = self.client.upload(bytes);
                 scene.name = name.clone();
                 scene.map = Some(MapImage { asset, name, size });
-                self.keep_picture(Shelf::Front, &scene.name, asset, size);
+                self.keep_picture(Shelf::Front, &scene.name, asset, size, 0.0);
                 self.scene_fit(&mut scene);
                 self.send(ClientMsg::AddPage(scene));
             }
+            (Purpose::Repair(old), Data::Audio { bytes, .. } | Data::Image { bytes, .. }) => { let new = self.client.upload(bytes); self.send(ClientMsg::ReplaceAsset { old, new }); }
+            (Purpose::Library(shelf), Data::Audio { bytes, secs }) => { let asset = self.client.upload(bytes); self.keep_picture(shelf, &p.name, asset, [0, 0], secs); }
             (Purpose::Audio { effect }, Data::Audio { bytes, secs }) => {
                 // 끌어다 놓은 짧은 소리는 효과음으로 본다. 목록에서 바꿀 수 있다.
                 let effect = effect.unwrap_or(secs < 12.0);
                 let asset = self.client.upload(bytes.clone());
                 self.sounds.insert(asset, Some(bytes));
+                self.keep_picture(if effect { Shelf::Sound } else { Shelf::Music }, &p.name, asset, [0, 0], secs);
                 self.send(ClientMsg::AddTrack(Track { asset, name: p.name.chars().take(80).collect(), effect, secs, volume: 0.8, repeat: None }));
             }
             (Purpose::Sheet, Data::Text(text)) => self.docs.importing.get_or_insert_with(Default::default).text = text,
@@ -442,20 +498,16 @@ impl Table {
             (purpose, Data::Image { bytes, size }) => {
                 let asset = self.client.upload(bytes);
                 match purpose {
-                    Purpose::Library(shelf) => self.keep_picture(shelf, &p.name, asset, size),
+                    Purpose::Library(shelf) => self.keep_picture(shelf, &p.name, asset, size, 0.0),
                     Purpose::Map => {
-                        self.keep_picture(Shelf::Front, &name, asset, size);
+                        self.keep_picture(Shelf::Front, &name, asset, size, 0.0);
                         let mut s = self.scene.setup();
                         s.map = Some(MapImage { asset, name, size });
                         s.fit_image();
                         self.send(ClientMsg::Setup(Box::new(s)));
                     }
-                    Purpose::NewToken(pos) => { self.keep_picture(Shelf::Character, &name, asset, size); self.add_token(name, pos, Some(asset)) }
-                    Purpose::TokenImage(id) => if let Some(mut t) = self.side.token(id).or_else(|| self.scene.tokens.get(&id).cloned()) {
-                        t.image = Some(asset);
-                        self.side.set_token(&t);
-                        self.send(ClientMsg::PutToken(t));
-                    },
+                    Purpose::NewToken(pos) => { self.keep_picture(Shelf::Character, &name, asset, size, 0.0); self.add_token(name, pos, Some(asset)) }
+                    Purpose::TokenImage(id) => { self.keep_picture(Shelf::Character, &name, asset, size, 0.0); self.token_image(id, asset); }
                     Purpose::Handout => self.docs.set_image(asset),
                     _ => {}
                 }
@@ -464,9 +516,11 @@ impl Table {
         }
     }
 
-    /// 판에 바로 올린 그림도 다음에 다시 쓸 수 있게 라이브러리에 넣는다.
-    fn keep_picture(&self, shelf: Shelf, name: &str, asset: AssetHash, size: [u32; 2]) {
-        self.send(ClientMsg::PutPicture(Picture { id: 0, shelf, name: name.chars().take(60).collect(), asset, size }));
+    /// 올린 것은 다음에 다시 쓸 수 있게 공용 에셋에 넣는다. 이미 있는 파일이면 그대로 둔다.
+    fn keep_picture(&self, shelf: Shelf, name: &str, asset: AssetHash, size: [u32; 2], secs: f32) {
+        let have = self.pictures.values().any(|p| p.asset == asset && p.shelf == shelf);
+        if have || !(self.is_gm() || self.rules.upload) { return; }
+        self.send(ClientMsg::PutPicture(Picture { id: 0, shelf, name: name.chars().take(60).collect(), asset, size, owner: String::new(), shared: true, secs }));
     }
     /// 가져온 맵은 벽이 그림에 맞춰져 있으므로 크기를 그림대로 둔다.
     fn scene_fit(&self, s: &mut Scene) { s.unit = s.grid.cell.clamp(8.0, 1000.0); let mut n = s.setup(); n.fit_image(); s.set_setup(n); }
@@ -474,7 +528,7 @@ impl Table {
     pub fn add_token(&mut self, name: String, pos: [f32; 2], image: Option<AssetHash>) {
         let color = TOKEN_COLORS[self.scene.tokens.len() % TOKEN_COLORS.len()];
         let name = clean_name(&name).unwrap_or_else(|_| "토큰".into());
-        self.send(ClientMsg::PutToken(Token { name, pos, color, image, layer: self.board.layer, ..Default::default() }));
+        self.send(ClientMsg::PutToken(Token { name, pos, color, image, layer: self.active_layer(), order: self.edge(self.active_layer(), true), ..Default::default() }));
     }
 
     /// 새 토큰 자리. 이미 토큰이 있으면 옆 칸으로 비킨다.
@@ -491,12 +545,13 @@ impl Table {
         for f in files {
             match kind(&f) {
                 Kind::Sheet => self.assets.load(ctx, f, Purpose::Sheet),
+                Kind::Image | Kind::Audio if self.library.open => self.assets.load(ctx, f, Purpose::Library(self.library.shelf)),
                 _ if !me.gm => self.toast("맵과 토큰 파일은 GM만 올릴 수 있습니다".into()),
-                Kind::Image if self.library.open => self.assets.load(ctx, f, Purpose::Library(self.library.shelf)),
                 Kind::Image => self.dropped.push(f),
                 Kind::Audio => self.assets.load(ctx, f, Purpose::Audio { effect: None }),
                 Kind::Vtt => self.assets.load(ctx, f, Purpose::Vtt),
-                Kind::Other => self.toast("이미지, 음원, dd2vtt 맵, 캐릭터 JSON만 놓을 수 있습니다".into()),
+                Kind::Other if f.extension().is_some_and(|e| e == "rtable") => self.ask_load(f),
+                Kind::Other => self.toast("이미지, 음원, dd2vtt 맵, 캐릭터 JSON, 세션 파일만 놓을 수 있습니다".into()),
             }
         }
     }
@@ -515,38 +570,39 @@ impl Table {
         next
     }
 
-    fn top_bar(&mut self, ctx: &egui::Context, me: &Player, next: &mut Next) {
-        TopBottomPanel::top("top").show_separator_line(false).frame(Frame::none().inner_margin(Margin { left: 10.0, right: 10.0, top: 8.0, bottom: 4.0 })).show(ctx, |ui| {
+    /// 맨 위의 한 줄. 왼쪽은 세션 메뉴와 지금 상태, 오른쪽은 F1~F10 버튼이다.
+    fn header(&mut self, ctx: &egui::Context, me: &Player) {
+        self.tab_keys(ctx, me);
+        let key = |k| ctx.input(|i| i.key_pressed(k));
+        if key(Key::F8) { self.prefs.chat = !self.prefs.chat; }
+        if key(Key::F9) { self.toggle_library(); }
+        if key(Key::F10) { self.prefs.tools = !self.prefs.tools; }
+        TopBottomPanel::top("top").show_separator_line(false).exact_height(38.0).frame(Frame::none().fill(glass(PANEL)).inner_margin(Margin::symmetric(5.0, 4.0))).show(ctx, |ui| {
+            let r = ui.max_rect().expand(5.0);
+            block(ui, r, "top_back");
             ui.horizontal(|ui| {
-                ui.set_height(34.0);
-                // 방 이름을 비스듬한 노란 판에 얹는다.
-                let g = ui.painter().layout_no_wrap(self.room.clone(), bold(16.0), INK);
-                let (r, _) = ui.allocate_exact_size(vec2(g.size().x + 40.0, 34.0), Sense::hover());
-                ui.painter().add(Shape::convex_polygon(vec![r.left_top(), r.right_top(), r.right_bottom() - vec2(16.0, 0.0), r.left_bottom()], AMBER, Stroke::NONE));
-                ui.painter().galley(pos2(r.min.x + 12.0, r.center().y - g.size().y / 2.0), g, INK);
+                ui.set_height(30.0);
+                self.session_menu(ui, me);
                 if me.gm && self.gm.pages.len() > 1 { cell(ui, if self.page == self.gm.active || self.gm.places.iter().any(|(n, p)| *p == self.page && *n != me.name) { "페이지" } else { "나만 보는 페이지" }, page_name(&self.scene.name)); }
-                if me.gm && (tile(ui, vec2(96.0, 34.0), "에셋 F9", "", self.library.open).on_hover_text("전경, 배경, 캐릭터, 마커, 컷인 그림을 모아 두고 씁니다").clicked() || ui.input(|i| i.key_pressed(Key::F9))) { self.toggle_library(); }
-                cell(ui, "참가", &self.players.len().to_string());
                 if self.tracker.round > 0 { cell(ui, "라운드", &self.tracker.round.to_string()); }
-                if let (Some(l), false) = (self.latency, me.gm) { cell(ui, "지연", &format!("{}ms", l.as_millis())); }
+                if let (Some(l), false) = (self.latency.usual(), me.gm) { self.latency.show(ui, l); }
                 if self.assets.busy > 0 { ui.spinner(); }
-                // 접속 정보와 나가기는 오른쪽 끝에 모은다.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    if tile(ui, vec2(70.0, 34.0), if self.hosting.is_some() { "방 닫기" } else { "나가기" }, "", false).clicked() {
-                        if self.hosting.is_some() { self.confirm_leave = Some(Exit::ToLobby) } else { *next = Next::Leave(None) }
-                    }
-                    let mut copied = None;
-                    if let Some(a) = &self.address {
-                        match self.hosting.as_ref().map(|h| h.host.invite()) {
-                            Some(Invite::Ready(code)) => if tile(ui, vec2(110.0, 34.0), "초대 코드 복사", "", false).on_hover_text("인터넷으로 참가하는 사람은 이 코드를 주소 칸에 붙여 넣습니다.\n포트포워딩이 필요 없고 통신이 암호화됩니다.").clicked() { copied = Some((code, "초대 코드를 복사했습니다")); },
-                            Some(Invite::Opening) => { cell(ui, "초대 코드", "만드는 중"); ctx.request_repaint_after(Duration::from_millis(300)); }
-                            Some(Invite::Failed(e)) => { ui.scope(|ui| cell(ui, "초대 코드", "사용 불가")).response.on_hover_text(e); }
-                            _ => {}
+                    // 오른쪽 끝에 붙인 채 F1부터 왼쪽에서 오른쪽으로 놓는다.
+                    let n = if me.gm { 10.0 } else { 8.0 };
+                    ui.allocate_ui_with_layout(vec2(n * (HEAD.x + 4.0) - 4.0, 30.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        self.tab_buttons(ui, me);
+                        let r = key_button(ui, HEAD, Icon::Chat, "채팅", "F8", if self.prefs.chat { "누르면 접어서 맵을 넓게 봅니다" } else { "누르면 펼칩니다" }, self.prefs.chat);
+                        if self.chat.unread > 0 {
+                            let c = r.rect.right_top() + vec2(-6.0, 6.0);
+                            ui.painter().circle_filled(c, 7.0, RED);
+                            ui.painter().text(c, Align2::CENTER_CENTER, self.chat.unread.min(99), bold(9.5), Color32::WHITE);
                         }
-                        if tile(ui, vec2(150.0, 34.0), a, "", false).on_hover_text("같은 공유기 안에서 쓰는 주소입니다. 눌러서 복사합니다.").clicked() { copied = Some((a.clone(), "주소를 복사했습니다")); }
-                    } else if self.hosting.is_some() { cell(ui, "혼자 준비 중", "외부 접속 꺼짐"); }
-                    if let Some((text, note)) = copied { ui.output_mut(|o| o.copied_text = text); self.toast(note.into()); }
+                        if r.clicked() { self.prefs.chat = !self.prefs.chat; }
+                        if key_button(ui, HEAD, Icon::Library, "에셋 라이브러리", "F9", "서버에 모인 그림과 소리를 꺼내 씁니다", self.library.open).clicked() { self.toggle_library(); }
+                        if key_button(ui, HEAD, Icon::Tools, "도구창", "F10", if self.prefs.tools { "누르면 왼쪽 도구창을 접습니다" } else { "누르면 왼쪽 도구창을 펼칩니다" }, self.prefs.tools).clicked() { self.prefs.tools = !self.prefs.tools; }
+                    });
                 });
             });
         });
@@ -595,20 +651,29 @@ impl Table {
         if done { self.dropped.clear(); }
     }
 
+    /// 플레이어가 나가는 일과 GM이 방을 닫는 일을 나눠 묻는다.
     fn leave_dialog(&mut self, ctx: &egui::Context, next: &mut Next) {
         let Some(exit) = self.confirm_leave else { return };
+        let hosting = self.hosting.is_some();
         let saved = self.hosting.as_ref().and_then(|h| h.file.as_ref()).map(|f| f.display().to_string());
         modal(ctx, "leave", |ui| {
-            ui.heading("방을 닫을까요?");
-            let others = self.players.len().saturating_sub(1);
-            if others > 0 { ui.label(format!("참가자 {others}명의 연결이 끊어집니다.")); }
-            match &saved {
-                Some(f) => { ui.label("지금까지의 내용은 저장됩니다."); ui.label(muted(f)); }
-                None => { ui.label("저장 파일이 없는 방이라 내용이 모두 사라집니다."); }
+            if hosting {
+                ui.heading("세션을 끝내고 방을 닫을까요?");
+                let others = self.players.len().saturating_sub(1);
+                if others > 0 { ui.label(format!("참가자 {others}명의 연결이 끊어집니다.")); }
+                match (&saved, &self.gm.unsaved) {
+                    (_, Some(e)) => { ui.label(RichText::new(format!("자동 저장이 실패한 상태입니다. {e}")).color(RED_TEXT)); ui.label("세션 메뉴의 저장으로 다른 곳에 먼저 내보내는 것이 안전합니다."); }
+                    (Some(f), _) => { ui.label("아직 저장되지 않은 내용까지 저장한 뒤 닫습니다."); ui.label(muted(f)); }
+                    (None, _) => { ui.label("저장 파일이 없는 방이라 내용이 모두 사라집니다."); }
+                }
+            } else {
+                ui.heading("룸에서 나갈까요?");
+                ui.label("방은 계속 열려 있고, 같은 이름으로 다시 들어올 수 있습니다.");
+                if self.token_win.as_ref().is_some_and(|w| w.dirty()) { ui.label(RichText::new("토큰 설정에 저장하지 않은 변경이 있습니다.").color(RED_TEXT)); }
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.add(primary(if saved.is_some() { "저장하고 닫기" } else { "방 닫기" })).clicked() {
+                if ui.add(primary(match (hosting, saved.is_some()) { (true, true) => "저장하고 닫기", (true, false) => "방 닫기", _ => "나가기" })).clicked() {
                     match exit {
                         Exit::ToLobby => *next = Next::Leave(None),
                         Exit::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
@@ -622,6 +687,7 @@ impl Table {
     fn closed_dialog(&mut self, ctx: &egui::Context, next: &mut Next) {
         let Some(why) = self.closed.clone() else { return };
         self.sound.send(Cmd::Sync(vec![]));
+        self.sound.send(Cmd::Dice(None));
         modal(ctx, "closed", |ui| {
             ui.heading("연결이 끊어졌습니다");
             ui.label(why);
@@ -639,6 +705,19 @@ impl Table {
         });
     }
 
+    fn lost_dialog(&mut self, ctx: &egui::Context, next: &mut Next) {
+        let Some(since) = self.lost else { return };
+        ctx.request_repaint_after(Duration::from_millis(200));
+        // 금세 돌아오면 창을 번쩍이지 않는다.
+        if since.elapsed() < Duration::from_millis(700) { return; }
+        modal(ctx, "lost", |ui| {
+            ui.horizontal(|ui| { ui.spinner(); ui.heading("다시 연결하는 중"); });
+            ui.label(format!("호스트와 연결이 끊겨 스스로 다시 연결하고 있습니다. ({}초째)", since.elapsed().as_secs()));
+            ui.add_space(8.0);
+            if ui.add(Button::new("처음 화면으로").min_size(vec2(0.0, 36.0))).clicked() { *next = Next::Leave(None); }
+        });
+    }
+
     fn show_toasts(&mut self, ctx: &egui::Context) {
         const SHOW: Duration = Duration::from_secs(4);
         self.toasts.retain(|(_, t)| t.elapsed() < SHOW);
@@ -649,6 +728,47 @@ impl Table {
                 Frame::none().fill(INK).stroke(Stroke::new(1.0_f32, MUTED)).rounding(2.0).inner_margin(Margin::symmetric(14.0, 9.0)).show(ui, |ui| ui.add(Label::new(s).extend()));
             }
         });
+    }
+}
+
+/// 최근 1분 동안 잰 지연.
+#[derive(Default)]
+struct Latency { all: VecDeque<(Instant, Duration)>, route: Option<Route> }
+
+impl Latency {
+    fn add(&mut self, d: Duration, r: Route) {
+        self.all.retain(|x| x.0.elapsed() < Duration::from_secs(60));
+        self.all.push_back((Instant::now(), d));
+        self.route = Some(r);
+    }
+    /// 최근 다섯 번의 중간값. 한 번 튄 값에 흔들리지 않는다.
+    fn usual(&self) -> Option<Duration> {
+        let mut v: Vec<_> = self.all.iter().rev().take(5).map(|x| x.1).collect();
+        v.sort();
+        v.get(v.len() / 2).copied()
+    }
+    fn show(&self, ui: &mut Ui, now: Duration) {
+        let top = self.all.iter().map(|x| x.1).max().unwrap_or(now);
+        ui.scope(|ui| cell(ui, "지연", &format!("{}ms", now.as_millis()))).response.on_hover_text(format!("최근 1분에서 가장 길었던 지연: {}ms\n{}", top.as_millis(), match self.route {
+            Some(Route::Relay) => "공개 중계 서버를 거쳐 연결되어 있어 느릴 수 있습니다",
+            Some(Route::Direct) => "호스트와 바로 연결되어 있습니다 (초대 코드)",
+            _ => "호스트와 바로 연결되어 있습니다",
+        }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_spike_does_not_change_the_shown_latency() {
+        let mut l = Latency::default();
+        assert_eq!(l.usual(), None);
+        for ms in [30, 31, 900, 29, 32] { l.add(Duration::from_millis(ms), Route::Plain); }
+        assert_eq!(l.usual(), Some(Duration::from_millis(31)));
+        for _ in 0..3 { l.add(Duration::from_millis(400), Route::Relay); }
+        assert_eq!(l.usual(), Some(Duration::from_millis(400)));
     }
 }
 

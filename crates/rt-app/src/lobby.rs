@@ -107,7 +107,7 @@ impl Lobby {
                 ui.add_enabled_ui(last.is_some(), |ui| {
                     if tile(ui, vec2(w, h * 0.28), "이어하기", &caption, !joining && self.file.is_some()).clicked() { (self.joining, self.file) = (Some(false), last); }
                 });
-                if tile(ui, vec2(w, h * 0.36), "참가", "JOIN  ·  초대 코드나 주소로 들어갑니다", joining).clicked() { self.joining = Some(true); }
+                if tile(ui, vec2(w, h * 0.36), "참가", "JOIN  ·  초대 코드나 링크로 들어갑니다", joining).clicked() { self.joining = Some(true); }
             });
             let left = (menu.min.x - 24.0 - 380.0).max(full.min.x + 24.0);
             let form = Rect::from_min_max(pos2(left, menu.min.y), pos2(menu.min.x - 24.0, menu.max.y));
@@ -150,9 +150,6 @@ impl Lobby {
         ui.horizontal(|ui| {
             ui.label(muted("최대 인원"));
             ui.add(DragValue::new(&mut self.max_players).range(1..=32).suffix("명"));
-            ui.add_space(8.0);
-            ui.label(muted("포트"));
-            ui.add(DragValue::new(&mut self.port).range(1024..=65535).custom_formatter(|n, _| format!("{n:.0}")));
         });
         ui.checkbox(&mut self.local_only, "혼자 준비 (외부 접속 막기)");
         ui.add_enabled(!self.local_only, Checkbox::new(&mut self.invite, "초대 코드 만들기 (인터넷 너머에서 접속)"))
@@ -164,7 +161,7 @@ impl Lobby {
     fn join_form(&mut self, ui: &mut Ui, start: &mut Option<Start>) {
         ui.heading("접속 정보");
         ui.add_space(8.0);
-        let a = field(ui, "주소 또는 초대 코드", &mut self.addr, "예: 192.168.0.5:7777", false);
+        let a = field(ui, "초대 코드 또는 접속 링크", &mut self.addr, "GM에게 받은 것을 붙여 넣으세요", false);
         let p = field(ui, "비밀번호", &mut self.join_password, "없으면 비워 두세요", true);
         ui.add_space(10.0);
         // 주소를 치는 동안 화면이 다른 메뉴로 넘어가지 않게 고정한다.
@@ -223,7 +220,7 @@ impl Lobby {
         let room = clean_name(&self.room).unwrap_or_else(|_| "새 모험".into());
         let file = self.file.clone().or_else(|| folder().map(|d| fresh(&d, &room)));
         *start = Some(Start::Host(
-            HostConfig { room, port: self.port, password: self.host_password.clone(), max_players: self.max_players, local_only: self.local_only, file, invite: self.invite },
+            HostConfig { room, port: self.port, password: self.host_password.clone(), max_players: self.max_players, local_only: self.local_only, file, invite: self.invite, library: folder().map(|d| d.join(rt_net::library::FILE)) },
             name,
             self.prefs,
         ));
@@ -232,7 +229,7 @@ impl Lobby {
     pub fn join(&mut self, start: &mut Option<Start>) {
         let Some(name) = self.checked_name() else { return };
         if self.addr.trim().is_empty() {
-            self.error = Some("접속할 주소를 입력하세요".into());
+            self.error = Some("초대 코드나 접속 링크를 넣어 주세요".into());
             return;
         }
         *start = Some(Start::Join(Login { addr: self.addr.clone(), name, password: self.join_password.clone(), gm_key: None }, self.prefs));

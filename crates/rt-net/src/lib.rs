@@ -1,5 +1,9 @@
 //! 호스트 서버와 클라이언트. 화면 코드는 [`client::Client`]와 [`server::Host`]만 쓴다.
 pub mod client;
+mod disk;
+pub mod ext;
+pub mod library;
+mod pacer;
 pub mod proto;
 pub mod server;
 mod script;

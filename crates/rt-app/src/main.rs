@@ -12,13 +12,17 @@ mod harness;
 mod ink;
 mod library;
 mod lobby;
+mod menu;
 mod mixer;
 mod pages;
 mod props;
+mod session;
 mod side;
 mod sound;
 mod table;
+mod text;
 mod theme;
+mod token;
 mod weather;
 
 use eframe::egui;

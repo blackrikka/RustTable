@@ -1,14 +1,17 @@
 //! 호스트와 클라이언트가 주고받는 메시지.
-use rt_core::{campaign::*, dice::Roll, draw::Drawing, prop::*, sheet::{Sheet, Value}, table::*, tracker::Tracker};
+use rt_core::{campaign::*, dice::Roll, draw::Drawing, prop::*, room::*, sheet::{Sheet, Value}, table::*, tracker::Tracker};
+use crate::wire::Outdated;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// 메시지 모양이 바뀌면 올린다. 다른 버전끼리는 접속을 거절한다.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
+/// 들어올 때 받는 표. 연결이 끊긴 뒤 같은 사람임을 보인다.
+pub type Ticket = [u8; 32];
 pub const DEFAULT_PORT: u16 = 7777;
 pub const MAX_ASSET: usize = 64 * 1024 * 1024;
-/// 플레이어가 올릴 수 있는 이미지 크기. 토큰 그림에만 쓴다.
-pub const MAX_PLAYER_ASSET: usize = 4 * 1024 * 1024;
+/// 플레이어가 올릴 수 있는 파일 크기.
+pub const MAX_PLAYER_ASSET: usize = 20 * 1024 * 1024;
 /// 맵 이미지 한 변의 최대 픽셀.
 pub const MAX_IMAGE_SIDE: u32 = 20_000;
 pub const MAX_CHAT: usize = 2000;
@@ -16,8 +19,7 @@ pub const MAX_NAME: usize = 24;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ClientMsg {
-    Hello { version: u32, name: String, password: [u8; 32], gm: Option<[u8; 32]> },
-    Heartbeat(u64),
+    Hello { version: u32, name: String, password: [u8; 32], gm: Option<[u8; 32]>, /** 끊겼다가 돌아온 사람이면 앞서 받은 표 */ ticket: Option<Ticket> },
     WantAsset(AssetHash),
     // 채팅
     Say(String),
@@ -32,6 +34,14 @@ pub enum ClientMsg {
     MoveToken { id: TokenId, pos: Pt, done: bool },
     /// `id`가 0이면 새로 만든다. 새 항목의 번호는 호스트가 정한다.
     PutToken(Token),
+    /// 상태 바의 값만 바꾼다. 시트에 연결된 바는 시트를 바꾼다.
+    SetBar { token: TokenId, bar: u8, now: i64, max: Option<i64> },
+    /// 이 토큰을 연결된 시트의 기본 토큰으로 삼는다.
+    KeepToken(TokenId),
+    /// 파티를 통째로 정한다.
+    Party(Vec<TokenId>),
+    /// 파티의 토큰들을 이 자리 둘레에 모은다.
+    PlaceParty(Pt),
     RemoveToken(TokenId),
     /// 맵 설정과 분위기를 통째로 바꾼다.
     Setup(Box<Setup>),
@@ -46,7 +56,8 @@ pub enum ClientMsg {
     Erase(ItemId),
     /// 레이어의 그림을 모두 지운다 (GM만).
     EraseAll(Layer),
-    MapPing(Pt),
+    /// `focus`이면 모두의 화면이 이 자리로 옮겨 간다 (GM만).
+    MapPing { pos: Pt, focus: bool },
     // 물건
     /// 덱의 카드와 이미 있는 물건의 자리는 바꾸지 않는다.
     PutProp(Prop),
@@ -68,8 +79,18 @@ pub enum ClientMsg {
     /// 한 사람만 보낸다. `None`이면 다시 모두와 같은 페이지를 본다.
     SendPage(String, Option<ItemId>),
     // 라이브러리
+    /// `id`가 0이면 새로 등록한다. 올린 사람과 GM만 고치고 지운다.
     PutPicture(Picture),
     RemovePicture(ItemId),
+    // 룸
+    SetRoom(Box<RoomSettings>),
+    Kick(String),
+    PutVar(RoomVar),
+    SetVar(ItemId, VarValue),
+    RemoveVar(ItemId),
+    SetExt(String, ExtState),
+    /// 잃어버린 에셋을 다른 파일로 바꾼다.
+    ReplaceAsset { old: AssetHash, new: AssetHash },
     // 시트와 전투
     PutSheet(Sheet),
     EditField { sheet: ItemId, section: u32, field: u32, value: Value },
@@ -97,6 +118,10 @@ pub enum ClientMsg {
     Redo,
 }
 
+/// 세션 메뉴의 룸 설정. 비밀번호와 인원은 이 방을 여는 동안만 쓰인다.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RoomSettings { pub name: String, pub max_players: usize, /** `None`이면 그대로 둔다 */ pub password: Option<String>, pub rules: Rules }
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SoundCmd { Play, Stop, Pause, Resume, /** 이 자리(초)로 옮긴다 */ Seek(f32) }
 
@@ -118,6 +143,7 @@ pub struct View {
     pub handouts: Vec<Handout>,
     pub playing: Vec<Playing>,
     pub log: Vec<ChatEntry>,
+    pub vars: Vec<RoomVar>,
     pub gm: Option<GmView>,
 }
 
@@ -140,20 +166,28 @@ pub struct GmView {
     pub active: ItemId,
     /// 사람마다 보고 있는 페이지. 지금 없는 플레이어도 들어 있다.
     pub places: BTreeMap<String, ItemId>,
-    pub library: Vec<Picture>,
     pub tracks: Vec<Track>,
     pub scripts: Vec<Script>,
     /// 지금 없는 사람까지 포함한 플레이어 이름.
     pub roster: Vec<String>,
     pub snapshots: Vec<SnapshotInfo>,
+    pub party: Vec<TokenId>,
+    pub exts: BTreeMap<String, ExtState>,
+    /// 시트마다 저장해 둔 기본 토큰.
+    pub defaults: BTreeMap<ItemId, Token>,
+    pub max_players: usize,
+    pub locked: bool,
+    /// 원본을 찾을 수 없는 에셋과 쓰이는 곳.
+    pub missing: Vec<(AssetHash, String)>,
+    /// 자동 저장이 실패했으면 그 까닭.
+    pub unsaved: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ServerMsg {
     Challenge { version: u32, nonce: [u8; 32] },
     Reject(String),
-    Welcome { you: PlayerId, room: String, players: Vec<Player>, view: Box<View> },
-    Heartbeat(u64),
+    Welcome { you: PlayerId, room: String, players: Vec<Player>, view: Box<View>, ticket: Ticket },
     Players(Vec<Player>),
     Chat(ChatEntry),
     /// 요청한 사람에게만 보이는 안내.
@@ -167,7 +201,12 @@ pub enum ServerMsg {
     Drawing(ItemId, Option<Drawing>),
     Prop(ItemId, Option<Prop>),
     CutIn(AssetHash),
-    MapPing { by: String, pos: Pt },
+    MapPing { by: String, pos: Pt, focus: bool },
+    Room { name: String, rules: Rules },
+    Vars(Vec<RoomVar>),
+    /// 이 사람이 볼 수 있는 공용 에셋 전부.
+    Library(Vec<Picture>),
+    Picture(ItemId, Option<Picture>),
     /// 다른 페이지로 옮겨 갔다.
     Page { id: ItemId, scene: Box<Scene>, props: Vec<Prop> },
     View(Box<View>),
@@ -183,6 +222,12 @@ pub enum ServerMsg {
     History { undo: Vec<String>, redo: Vec<String> },
     /// 곧 쓸 소리를 미리 받아 두게 한다.
     Preload(Vec<AssetHash>),
+}
+
+impl Outdated for ClientMsg {}
+impl Outdated for ServerMsg {
+    /// 밀린 이동은 마지막 자리만 보내면 된다.
+    fn replaces(&self) -> Option<u32> { if let ServerMsg::TokenMoved { id, .. } = self { Some(*id) } else { None } }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

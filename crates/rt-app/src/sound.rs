@@ -1,5 +1,5 @@
 //! 소리. 창이 최소화돼도 끊기지 않도록 전용 스레드가 재생과 페이드를 맡는다.
-use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
+use rodio::{buffer::SamplesBuffer, Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 use rt_core::table::AssetHash;
 use std::{io::Cursor, sync::{mpsc, Arc}, time::{Duration, Instant}};
 
@@ -59,7 +59,9 @@ impl Play {
 pub enum Cmd {
     /// 나야 하는 소리를 모두 적는다. 빠진 것은 멎는다.
     Sync(Vec<Play>),
-    Volume { music: f32, effect: f32 },
+    Volume { music: f32, effect: f32, dice: f32 },
+    /// 주사위 소리. 앞의 것은 언제나 멎는다.
+    Dice(Option<Arc<Vec<f32>>>),
 }
 
 pub struct Sound { tx: mpsc::Sender<Cmd> }
@@ -90,7 +92,13 @@ fn run(rx: mpsc::Receiver<Cmd>) {
     const STEP: Duration = Duration::from_millis(30);
     let mut out: Option<MixerDeviceSink> = None;
     let mut voices: Vec<Voice> = vec![];
-    let (mut music, mut effect) = (0.6, 0.8);
+    let mut dice: Option<Player> = None;
+    let (mut music, mut effect, mut rattle) = (0.6, 0.8, 0.7);
+    // 소리 장치가 없는 PC에서도 나머지 기능은 그대로 쓸 수 있어야 한다.
+    let open = |out: &mut Option<MixerDeviceSink>| if out.is_none() {
+        *out = DeviceSinkBuilder::open_default_sink().ok();
+        if let Some(o) = out { o.log_on_drop(false); }
+    };
     loop {
         let cmd = match rx.recv_timeout(if voices.is_empty() { Duration::from_secs(3600) } else { STEP }) {
             Ok(c) => Some(c),
@@ -98,13 +106,19 @@ fn run(rx: mpsc::Receiver<Cmd>) {
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
         match cmd {
-            Some(Cmd::Volume { music: m, effect: e }) => (music, effect) = (m, e),
+            Some(Cmd::Volume { music: m, effect: e, dice: d }) => { (music, effect, rattle) = (m, e, d); if let Some(p) = &dice { p.set_volume(d * d); } }
+            Some(Cmd::Dice(s)) => {
+                if let Some(p) = dice.take() { p.stop(); }
+                let Some(s) = s.filter(|_| rattle > 0.0) else { continue };
+                open(&mut out);
+                let Some(o) = &out else { continue };
+                let p = Player::connect_new(o.mixer());
+                p.set_volume(rattle * rattle);
+                p.append(SamplesBuffer::new(std::num::NonZero::new(1).unwrap(), std::num::NonZero::new(crate::dice3d::RATE).unwrap(), s.to_vec()));
+                dice = Some(p);
+            }
             Some(Cmd::Sync(list)) => {
-                // 소리 장치가 없는 PC에서도 나머지 기능은 그대로 쓸 수 있어야 한다.
-                if !list.is_empty() && out.is_none() {
-                    out = DeviceSinkBuilder::open_default_sink().ok();
-                    if let Some(o) = &mut out { o.log_on_drop(false); }
-                }
+                if !list.is_empty() { open(&mut out); }
                 for v in &mut voices { if !list.iter().any(|p| p.hash == v.play.hash) { (v.gone, v.target) = (true, 0.0); } }
                 let Some(o) = &out else { continue };
                 for p in list {

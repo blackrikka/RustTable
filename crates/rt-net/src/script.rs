@@ -3,7 +3,7 @@
 //! 명령을 부를 때마다 새 Lua 환경에서 스크립트를 읽고 실행한다. 스크립트가 바꾸려는 것은
 //! [`Effect`]로 모아 두었다가 오류 없이 끝났을 때만 호스트가 한꺼번에 적용한다.
 use mlua::{Function, HookTriggers, Lua, LuaOptions, StdLib, Value as LV, VmState};
-use rt_core::{campaign::Script, dice::{self, Outcome, Roll}, sheet::{Sheet, Value}, table::Player};
+use rt_core::{campaign::Script, dice::{self, Outcome, Roll}, room::{RoomVar, VarValue}, sheet::{Sheet, Value}, table::Player};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc, time::{Duration, Instant}};
 
 const MEMORY: usize = 16 * 1024 * 1024;
@@ -15,9 +15,10 @@ pub enum Effect {
     Say(String),
     Roll(String, Roll),
     Set { sheet: u32, field: String, value: Value },
+    Var(u32, VarValue),
 }
 
-struct State { sheets: Vec<Sheet>, effects: Vec<Effect> }
+struct State { sheets: Vec<Sheet>, vars: Vec<RoomVar>, effects: Vec<Effect> }
 
 impl State {
     fn push(&mut self, e: Effect) -> mlua::Result<()> {
@@ -38,15 +39,15 @@ fn explain(name: &str, e: mlua::Error) -> String {
 
 /// 켜진 스크립트에 등록된 명령 이름들. 문법 오류를 미리 찾는 데도 쓴다.
 pub fn check(s: &Script) -> Result<Vec<String>, String> {
-    let st = Rc::new(RefCell::new(State { sheets: vec![], effects: vec![] }));
+    let st = Rc::new(RefCell::new(State { sheets: vec![], vars: vec![], effects: vec![] }));
     let (_lua, cmds) = load(s, &st)?;
     let cmds = cmds.borrow().keys().cloned().collect();
     Ok(cmds)
 }
 
 /// 명령을 실행한다. 등록한 스크립트가 없으면 `None`.
-pub fn run(scripts: &[Script], sheets: Vec<Sheet>, who: &Player, name: &str, args: &str) -> Option<Result<Vec<Effect>, String>> {
-    let st = Rc::new(RefCell::new(State { sheets, effects: vec![] }));
+pub fn run(scripts: &[Script], sheets: Vec<Sheet>, vars: Vec<RoomVar>, who: &Player, name: &str, args: &str) -> Option<Result<Vec<Effect>, String>> {
+    let st = Rc::new(RefCell::new(State { sheets, vars, effects: vec![] }));
     for s in scripts.iter().filter(|s| s.enabled) {
         let (lua, cmds) = match load(s, &st) { Ok(v) => v, Err(e) => return Some(Err(e)) };
         st.borrow_mut().effects.clear();
@@ -137,6 +138,26 @@ fn environment(st: &Rc<RefCell<State>>, cmds: &Commands) -> mlua::Result<Lua> {
         f.value = new.clone();
         s.push(Effect::Set { sheet: id, field, value: new })
     })?)?;
+    let s = st.clone();
+    // 룸 변수. 이름만 주면 값을 돌려주고(없으면 nil), 값까지 주면 바꾼다.
+    rt.set("var", lua.create_function(move |lua, (name, v): (String, Option<LV>)| {
+        let mut s = s.borrow_mut();
+        let Some(x) = s.vars.iter_mut().find(|x| x.name == name) else { return if v.is_some() { Err(fail(format!("'{name}' 룸 변수가 없습니다"))) } else { Ok(LV::Nil) } };
+        if let Some(v) = v {
+            let new = match (&x.value, &v) {
+                (VarValue::Number(_), LV::Integer(n)) => Some(VarValue::Number(*n as f64)),
+                (VarValue::Number(_), LV::Number(n)) => Some(VarValue::Number(*n)),
+                (VarValue::Bool(_), LV::Boolean(b)) => Some(VarValue::Bool(*b)),
+                (VarValue::Text(_), v) => v.to_string().ok().map(VarValue::Text),
+                _ => None,
+            }.filter(VarValue::ok).ok_or_else(|| fail(format!("'{name}' 룸 변수에 넣을 수 없는 값입니다")))?;
+            x.value = new.clone();
+            let id = x.id;
+            s.push(Effect::Var(id, new))?;
+            return Ok(v);
+        }
+        Ok(match &x.value { VarValue::Number(n) => if n.fract() == 0.0 { LV::Integer(*n as i64) } else { LV::Number(*n) }, VarValue::Bool(b) => LV::Boolean(*b), VarValue::Text(t) => LV::String(lua.create_string(t)?) })
+    })?)?;
     g.set("rt", rt)?;
     Ok(lua)
 }
@@ -144,12 +165,14 @@ fn environment(st: &Rc<RefCell<State>>, cmds: &Commands) -> mlua::Result<Lua> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rt_core::table::Control;
 
     fn script(src: &str) -> Script { Script { name: "시험".into(), source: src.into(), enabled: true } }
     fn go(src: &str, args: &str) -> Result<Vec<Effect>, String> {
         let mut s = Sheet::templates().remove(0);
         (s.id, s.name) = (7, "고블린".into());
-        run(&[script(src)], vec![s], &Player { id: 1, name: "리아".into(), gm: false }, "공격", args).expect("명령이 있어야 한다")
+        let var = RoomVar { id: 3, name: "경보".into(), value: VarValue::Number(2.0), read: Control::GmOnly, write: Control::GmOnly };
+        run(&[script(src)], vec![s], vec![var], &Player { id: 1, name: "리아".into(), gm: false }, "공격", args).expect("명령이 있어야 한다")
     }
 
     #[test]
@@ -170,6 +193,13 @@ mod tests {
     }
 
     #[test]
+    fn room_variables_are_reachable() {
+        let e = go("rt.command('공격', function() rt.var('경보', rt.var('경보') + 1) rt.say(rt.var('경보') .. tostring(rt.var('없음'))) end)", "").unwrap();
+        assert_eq!(e, [Effect::Var(3, VarValue::Number(3.0)), Effect::Say("3nil".into())]);
+        assert!(go("rt.command('공격', function() rt.var('경보', true) end)", "").is_err());
+    }
+
+    #[test]
     fn sandbox_holds() {
         for name in ["os", "io", "require", "package", "debug", "load", "loadfile", "dofile"] {
             go(&format!("rt.command('공격', function() if {name} ~= nil then error('{name}') end end)"), "").unwrap();
@@ -187,6 +217,6 @@ mod tests {
     fn check_reports_commands_and_errors() {
         assert_eq!(check(&script("rt.command('가', function() end) rt.command('나', function() end)")).unwrap(), ["가", "나"]);
         assert!(check(&script("이건 lua가 아님")).is_err());
-        assert!(run(&[], vec![], &Player { id: 1, name: "a".into(), gm: true }, "없음", "").is_none());
+        assert!(run(&[], vec![], vec![], &Player { id: 1, name: "a".into(), gm: true }, "없음", "").is_none());
     }
 }

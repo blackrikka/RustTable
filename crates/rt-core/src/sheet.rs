@@ -74,6 +74,17 @@ impl Sheet {
     pub fn field(&self, label: &str) -> Option<&Field> { self.sections.iter().flat_map(|s| &s.fields).find(|f| f.label == label) }
     pub fn field_mut(&mut self, label: &str) -> Option<&mut Field> { self.sections.iter_mut().flat_map(|s| &mut s.fields).find(|f| f.label == label) }
 
+    /// `from`에서 `to`로 가며 바뀐 칸만 옮긴다. 칸의 구성이 달라졌으면 통째로 바꾼다.
+    pub fn shift(&mut self, from: &Sheet, to: &Sheet) {
+        let shape = |s: &Sheet| s.sections.iter().map(|x| (x.title.clone(), x.fields.iter().map(|f| f.label.clone()).collect::<Vec<_>>())).collect::<Vec<_>>();
+        if shape(self) != shape(to) || shape(from) != shape(to) { *self = to.clone(); return; }
+        macro_rules! each { ($($f:ident)*) => { $(if from.$f != to.$f { self.$f = to.$f.clone(); })* } }
+        each!(name control system weapons);
+        for ((c, a), b) in self.sections.iter_mut().zip(&from.sections).zip(&to.sections) {
+            for ((c, a), b) in c.fields.iter_mut().zip(&a.fields).zip(&b.fields) { if a != b { *c = b.clone(); } }
+        }
+    }
+
     /// 굴림식의 `{칸 이름}`을 값으로 바꾼다.
     pub fn fill(&self, expr: &str) -> Result<String, String> {
         let mut out = String::new();
@@ -86,7 +97,8 @@ impl Sheet {
                 Some(Value::Number(n)) | Some(Value::Pool(n, _)) => *n,
                 Some(Value::Check(b)) => *b as i64,
                 Some(Value::Text(_)) => return Err(format!("'{name}' 칸은 글자라서 굴림에 쓸 수 없습니다")),
-                None => return Err(format!("시트에 '{name}' 칸이 없습니다")),
+                // 시트에 없는 이름은 룸 변수일 수 있으므로 호스트가 풀게 둔다.
+                None => { out.push_str(&rest[i..=end]); rest = &rest[end + 1..]; continue }
             };
             out.push_str(&if v < 0 { format!("({v})") } else { v.to_string() });
             rest = &rest[end + 1..];
@@ -166,6 +178,6 @@ mod tests {
         s.field_mut("숙련").unwrap().value = Value::Number(-1);
         assert_eq!(s.fill("1d20+({근력}-10)/2+{숙련}").unwrap(), "1d20+(7-10)/2+(-1)");
         assert_eq!(s.fill("{체력}").unwrap(), "10");
-        assert!(s.fill("{없음}").is_err() && s.fill("{근력").is_err() && s.fill("{메모}").is_err());
+        assert!(s.fill("{없음}+{근력}").unwrap() == "{없음}+7" && s.fill("{근력").is_err() && s.fill("{메모}").is_err());
     }
 }

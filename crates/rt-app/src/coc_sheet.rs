@@ -57,7 +57,7 @@ impl Table {
                 ui.label(muted("캐릭터 이름"));
                 if ui.add(TextEdit::singleline(&mut s.name).font(bold(17.0)).char_limit(40).desired_width(190.0)).changed() { e.whole = true; }
                 if ui.add(Button::new(if speaking { "이 캐릭터로 말하는 중" } else { "이 캐릭터로 말하기" }).selected(speaking)).clicked() { tools = Some(Tool::Speak); }
-                ui.menu_button("더보기", |ui| {
+                drop_menu(ui, "더보기", |ui| {
                     for (t, n) in [(Tool::Layout, "칸 구성 고치기"), (Tool::Export, "JSON으로 내보내기"), (Tool::Copy, "복제")] { if ui.button(n).clicked() { tools = Some(t); ui.close_menu(); } }
                 });
                 if me.gm { ui.label(muted("주인")); if control_box(ui, &format!("owner{id}"), &mut s.control, &self.players) { e.whole = true; } }

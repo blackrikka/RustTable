@@ -9,6 +9,7 @@ const TOKEN_SIDE: u32 = 512;
 const CACHE_LIMIT: u64 = 2 << 30;
 const IMAGES: [&str; 6] = ["png", "jpg", "jpeg", "webp", "bmp", "gif"];
 const AUDIO: [&str; 5] = ["mp3", "ogg", "wav", "flac", "m4a"];
+const BOTH: [&str; 11] = ["png", "jpg", "jpeg", "webp", "bmp", "gif", "mp3", "ogg", "wav", "flac", "m4a"];
 const VTT: [&str; 3] = ["dd2vtt", "uvtt", "df2vtt"];
 
 pub enum Img {
@@ -30,6 +31,8 @@ pub enum Purpose {
     Vtt,
     Sheet,
     Script,
+    /// 잃어버린 에셋 대신 쓸 파일.
+    Repair(AssetHash),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -136,6 +139,8 @@ impl Assets {
         let (title, ext): (&str, &[&str]) = match purpose {
             Purpose::Map => ("맵 이미지 고르기", &IMAGES),
             Purpose::Audio { .. } => ("음원 고르기", &AUDIO),
+            Purpose::Library(s) if s.audio() => ("음원 고르기", &AUDIO),
+            Purpose::Repair(_) => ("빠진 자료 대신 쓸 파일 고르기", &BOTH),
             Purpose::Vtt => ("Universal VTT 맵 고르기", &VTT),
             Purpose::Sheet => ("캐릭터 JSON 고르기", &["json"]),
             Purpose::Script => ("Lua 스크립트 고르기", &["lua"]),
@@ -314,6 +319,9 @@ fn read(path: PathBuf, purpose: Purpose, side: u32) -> Result<Read, String> {
         Ok((Arc::new(bytes), size))
     };
     let data = match purpose {
+        Purpose::Library(s) if s.audio() => { let bytes = Arc::new(bytes); let secs = crate::sound::duration(bytes.clone()).map_err(fail)?; Data::Audio { bytes, secs } }
+        Purpose::Repair(_) if kind(&path) == Kind::Audio => { let bytes = Arc::new(bytes); let secs = crate::sound::duration(bytes.clone()).map_err(fail)?; Data::Audio { bytes, secs } }
+        Purpose::Repair(_) => { let (bytes, size) = image(bytes, false)?; Data::Image { bytes, size } }
         // 캐릭터는 토큰으로 쓰므로 줄여서 올린다.
         Purpose::Library(s) => { let (bytes, size) = image(bytes, s == Shelf::Character)?; Data::Image { bytes, size } }
         Purpose::Map | Purpose::Handout => { let (bytes, size) = image(bytes, false)?; Data::Image { bytes, size } }

@@ -95,6 +95,9 @@ pub struct Drawing {
     /// 점마다 남은 진하기. 비어 있으면 모두 온전하다.
     #[serde(default)]
     pub fade: Vec<f32>,
+    /// 같은 층의 그림 안에서 클수록 위.
+    #[serde(default)]
+    pub order: i32,
 }
 
 fn old_width() -> f32 { 4.0 }
@@ -104,7 +107,7 @@ fn yes() -> bool { true }
 
 impl Drawing {
     pub fn new(shape: Shape, color: [u8; 3]) -> Drawing {
-        Drawing { owner: String::new(), color, shape, layer: Layer::Token, brush: Brush::Pen, width: old_width(), opacity: 1.0, fill: 0.0, line: true, fade: vec![] }
+        Drawing { owner: String::new(), color, shape, layer: Layer::Token, brush: Brush::Pen, width: old_width(), opacity: 1.0, fill: 0.0, line: true, fade: vec![], order: 0 }
     }
     pub fn valid(&self) -> bool {
         self.shape.valid() && (0.1..=2000.0).contains(&self.width) && (0.0..=1.0).contains(&self.opacity) && (0.0..=1.0).contains(&self.fill)

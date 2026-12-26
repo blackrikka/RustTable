@@ -1,7 +1,7 @@
 //! 장면: 맵, 격자, 토큰, 벽, 조명, 그림. 호스트가 원본을 갖고, 클라이언트는 사본을 갖는다.
 use crate::draw::Drawing;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub type PlayerId = u32;
 pub type TokenId = u32;
@@ -24,14 +24,22 @@ pub enum Control {
     Anyone,
     /// 이름으로 지정하므로 플레이어가 재접속해도 유지된다.
     Player(String),
+    Players(BTreeSet<String>),
 }
 
 impl Control {
+    pub fn names(&self) -> BTreeSet<String> {
+        match self { Control::Player(n) => [n.clone()].into(), Control::Players(v) => v.clone(), _ => BTreeSet::new() }
+    }
+    pub fn of(names: BTreeSet<String>) -> Control {
+        match names.len() { 0 => Control::GmOnly, 1 => Control::Player(names.into_iter().next().unwrap()), _ => Control::Players(names) }
+    }
     pub fn allows(&self, p: &Player) -> bool {
         p.gm || match self {
             Control::GmOnly => false,
             Control::Anyone => true,
             Control::Player(n) => *n == p.name,
+            Control::Players(v) => v.contains(&p.name),
         }
     }
 }
@@ -42,14 +50,36 @@ pub enum Layer {
     /// 가구, 지형처럼 맵에 붙는 것. 플레이어는 보기만 한다.
     #[serde(rename = "Object")]
     Map,
-    /// 누구나 옮기고 고칠 수 있다.
+    /// 플레이어는 조작 권한을 받은 것만 옮기고 고친다.
     #[default]
     Token,
     /// 숨겨진 적과 메모. 플레이어에게는 보내지도 않는다.
     Gm,
 }
 
+/// 토큰에 딸린 정보를 누구에게 여는가.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Share { Gm, /** 토큰을 조작하는 사람 */ #[default] Owner, All }
+impl Share {
+    pub fn allows(self, p: &Player, owner: bool) -> bool { p.gm || match self { Share::Gm => false, Share::Owner => owner, Share::All => true } }
+}
+
+/// 토큰 위에 뜨는 상태 바. `field`가 있으면 연결한 시트의 그 칸을 따른다.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Bar { pub on: bool, pub now: i64, pub max: Option<i64>, pub field: Option<String>, pub color: [u8; 3], pub view: Share, pub edit: Share }
+impl Default for Bar { fn default() -> Self { Bar { on: false, now: 0, max: None, field: None, color: [84, 176, 96], view: Share::Owner, edit: Share::Owner } } }
+
+impl Bar {
+    /// 채울 만큼(0~1). 최댓값이 없거나 0이면 가득 찬 것으로 그린다.
+    pub fn part(&self) -> f32 { match self.max { Some(m) if m > 0 => (self.now as f32 / m as f32).clamp(0.0, 1.0), _ => 1.0 } }
+    pub fn text(&self) -> String { match self.max { Some(m) => format!("{}/{m}", self.now), None => self.now.to_string() } }
+}
+
+pub const BAR_COLORS: [[u8; 3]; 3] = [[84, 176, 96], [66, 134, 214], [214, 84, 66]];
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Token {
     pub id: TokenId,
     pub name: String,
@@ -59,7 +89,7 @@ pub struct Token {
     pub cells: f32,
     pub color: [u8; 3],
     pub image: Option<AssetHash>,
-    /// 이 토큰의 시야를 함께 보는 사람. 옮기는 권한은 층이 정한다.
+    /// 이 토큰을 조작하고 그 시야로 보는 사람.
     pub control: Control,
     pub layer: Layer,
     /// 이 토큰의 눈으로 보는가. 주인의 화면에 시야가 열린다.
@@ -68,25 +98,70 @@ pub struct Token {
     pub darkvision: f32,
     /// 들고 있는 빛의 거리 (칸). 0이면 없음.
     pub light: f32,
+    pub angle: f32,
+    /// 같은 층 안에서 클수록 위.
+    pub order: i32,
+    /// 실수로 옮기거나 바꾸지 못하게 붙박아 둔다. GM에게도 걸린다.
+    pub locked: bool,
+    /// 플레이어가 옮기지 못하게 막는다.
+    pub still: bool,
+    pub sheet: Option<ItemId>,
+    pub show_name: bool,
+    pub tint: Option<[u8; 3]>,
+    pub opacity: f32,
+    pub tip: String,
+    pub tip_view: Share,
+    pub bars: [Bar; 3],
+    /// GM만 보는 메모.
+    pub note: String,
 }
 
 impl Default for Token {
     fn default() -> Self {
         Token {
             id: 0, name: "토큰".into(), pos: [0.0; 2], cells: 1.0, color: [201, 74, 48], image: None, control: Control::GmOnly,
-            layer: Layer::Token, sees: true, darkvision: 0.0, light: 0.0,
+            layer: Layer::Token, sees: true, darkvision: 0.0, light: 0.0, angle: 0.0, order: 0, locked: false, still: false, sheet: None, show_name: true, tint: None, opacity: 1.0,
+            tip: String::new(), tip_view: Share::All, bars: BAR_COLORS.map(|color| Bar { color, ..Default::default() }), note: String::new(),
         }
     }
 }
 
 impl Token {
-    /// 옮기고 고칠 수 있는가.
-    pub fn movable_by(&self, p: &Player) -> bool { p.gm || self.layer == Layer::Token }
+    /// 고칠 수 있는가.
+    pub fn editable_by(&self, p: &Player) -> bool { p.gm || (self.layer == Layer::Token && self.control.allows(p)) }
     /// 이 사람의 토큰인가. 시야가 가려질 때 이 토큰의 눈으로 본다.
     pub fn owned_by(&self, p: &Player) -> bool { self.control.allows(p) }
     pub fn visible_to(&self, p: &Player) -> bool { p.gm || self.layer != Layer::Gm }
+    /// 이 사람에게 보내도 되는 부분만 남긴다. 숨긴 것은 값도 보내지 않는다.
+    pub fn view_for(&self, p: &Player) -> Option<Token> {
+        if p.gm { return Some(self.clone()); }
+        if !self.visible_to(p) { return None; }
+        let own = self.control.allows(p);
+        let mut t = self.clone();
+        t.note.clear();
+        if !own { t.sheet = None; }
+        if !own && !self.show_name { t.name.clear(); }
+        if !self.tip_view.allows(p, own) { t.tip.clear(); }
+        for b in &mut t.bars { if !(b.on && b.view.allows(p, own)) { *b = Bar { color: b.color, ..Default::default() }; } }
+        if !matches!(self.control, Control::Anyone) { t.control = if own { Control::Player(p.name.clone()) } else { Control::GmOnly }; }
+        Some(t)
+    }
+    /// 플레이어가 고친 것 가운데 바꿔도 되는 것만 받아들인다. 가려서 보낸 값이 원래 값을 지우지 않게 한다.
+    pub fn accept(&self, t: Token) -> Token {
+        let tip = if self.tip_view == Share::Gm { self.tip.clone() } else { t.tip };
+        Token { name: t.name, cells: t.cells, color: t.color, image: t.image, sees: t.sees, darkvision: t.darkvision, light: t.light, angle: t.angle, tint: t.tint, opacity: t.opacity, tip, ..self.clone() }
+    }
+    /// `from`에서 `to`로 가며 바뀐 항목만 옮긴다.
+    pub fn shift(&mut self, from: &Token, to: &Token) {
+        macro_rules! each { ($($f:ident)*) => { $(if from.$f != to.$f { self.$f = to.$f.clone(); })* } }
+        each!(name pos cells color image control layer sees darkvision light angle order locked still sheet show_name tint opacity tip tip_view note);
+        for i in 0..3 { if from.bars[i] != to.bars[i] { self.bars[i] = to.bars[i].clone(); } }
+    }
     pub fn valid(&self) -> bool {
-        valid_pos(self.pos) && (0.25..=20.0).contains(&self.cells) && (0.0..=200.0).contains(&self.darkvision) && (0.0..=200.0).contains(&self.light)
+        let n = |v: i64| v.abs() <= 1_000_000;
+        self.angle.is_finite() && self.order.abs() < 1_000_000 && (0.05..=1.0).contains(&self.opacity) && self.tip.chars().count() <= 200 && self.note.chars().count() <= 4000
+            && self.bars.iter().all(|b| n(b.now) && b.max.map_or(true, n) && b.field.as_ref().map_or(true, |f| f.chars().count() <= 40))
+            && valid_pos(self.pos) && (0.25..=20.0).contains(&self.cells) && (0.0..=200.0).contains(&self.darkvision) && (0.0..=200.0).contains(&self.light)
     }
 }
 
@@ -233,6 +308,8 @@ pub struct Scene {
     pub trim: bool,
     /// 맵 밖까지 화면 전체를 채우는 그림.
     pub background: Option<MapImage>,
+    /// 이 페이지에서 플레이어의 토큰 이동을 모두 막는다.
+    pub still: bool,
 }
 
 pub const DEFAULT_SIZE: [f32; 2] = [64.0, 36.0];
@@ -249,6 +326,7 @@ pub struct Setup {
     pub fog: bool,
     pub daylight: bool,
     pub weather: Weather,
+    pub still: bool,
 }
 
 impl Setup {
@@ -269,11 +347,11 @@ impl Scene {
     pub fn extent(&self) -> [f32; 2] { self.size.map(|s| s * self.unit) }
 
     pub fn setup(&self) -> Setup {
-        Setup { map: self.map.clone(), background: self.background.clone(), size: self.size, unit: self.unit, trim: self.trim, grid: self.grid.clone(), fog: self.fog, daylight: self.daylight, weather: self.weather }
+        Setup { map: self.map.clone(), background: self.background.clone(), size: self.size, unit: self.unit, trim: self.trim, grid: self.grid.clone(), fog: self.fog, daylight: self.daylight, weather: self.weather, still: self.still }
     }
     pub fn set_setup(&mut self, s: Setup) {
         (self.map, self.background, self.size, self.unit, self.trim) = (s.map, s.background, s.size, s.unit, s.trim);
-        (self.grid, self.fog, self.daylight, self.weather) = (s.grid, s.fog, s.daylight, s.weather);
+        (self.grid, self.fog, self.daylight, self.weather, self.still) = (s.grid, s.fog, s.daylight, s.weather, s.still);
     }
 
     /// 크기가 없던 옛 장면은 그림의 크기를 그대로 맵 크기로 삼는다. 좌표는 바뀌지 않는다.
@@ -285,6 +363,30 @@ impl Scene {
             s.fit_image();
             self.size = s.size;
         }
+    }
+
+    /// 지금 이 사람이 토큰을 옮길 수 있는가.
+    pub fn can_move(&self, t: &Token, p: &Player) -> bool { !t.locked && (p.gm || (t.editable_by(p) && !t.still && !self.still)) }
+
+    /// `at` 둘레에 크기가 `cells`인 토큰들을 겹치지 않게 놓을 자리. `skip`은 이미 있는 자리를 치지 않을 토큰.
+    pub fn room_for(&self, at: Pt, cells: &[f32], skip: &BTreeSet<TokenId>) -> Vec<Pt> {
+        let g = &self.grid;
+        let half = |c: f32| c * g.cell * 0.5;
+        let mut taken: Vec<(Pt, f32)> = self.tokens.values().filter(|t| t.layer == Layer::Token && !skip.contains(&t.id)).map(|t| (t.pos, half(t.cells))).collect();
+        let size = self.extent();
+        cells.iter().map(|c| {
+            let r = half(*c);
+            let put = |i: i32, j: i32| { let p = [at[0] + i as f32 * g.cell, at[1] + j as f32 * g.cell]; if g.snap { g.snap(p, *c) } else { p } };
+            let mut near: Vec<Pt> = (-12..=12).flat_map(|i| (-12..=12).map(move |j| (i, j))).map(|(i, j)| put(i, j)).collect();
+            let far = |p: &Pt| (p[0] - at[0]).hypot(p[1] - at[1]);
+            near.sort_by(|a, b| far(a).total_cmp(&far(b)));
+            let free = |p: &Pt| taken.iter().all(|(q, k)| (p[0] - q[0]).abs().max((p[1] - q[1]).abs()) > (r + k) * 0.9);
+            let inside = |p: &Pt| (0..2).all(|i| p[i] >= 0.0 && p[i] <= size[i]) && !self.move_blocked(at, *p);
+            // 벽 너머나 맵 밖은 다른 자리가 없을 때만 쓴다.
+            let p = near.iter().find(|p| free(p) && inside(p)).or_else(|| near.iter().find(|p| free(p))).copied().unwrap_or(at);
+            taken.push((p, r));
+            p
+        }).collect()
     }
 
     /// 두 지점 사이를 벽이 막는가.
@@ -299,7 +401,7 @@ impl Scene {
     /// 이 사람에게 보내도 되는 부분만 남긴다.
     pub fn view_for(&self, p: &Player) -> Scene {
         let mut s = self.clone();
-        s.tokens.retain(|_, t| t.visible_to(p));
+        s.tokens = self.tokens.iter().filter_map(|(i, t)| Some((*i, t.view_for(p)?))).collect();
         s.drawings.retain(|_, d| p.gm || d.layer != Layer::Gm);
         s
     }
@@ -351,6 +453,35 @@ mod tests {
         let mut c = n.clone();
         c.set_setup(s.setup());
         assert_eq!(c.setup(), s.setup());
+    }
+
+    #[test]
+    fn hidden_parts_of_a_token_never_leave_the_host() {
+        let [a, b] = ["리아", "카일"].map(|n| Player { id: 1, name: n.into(), gm: false });
+        let mut t = Token { name: "변장한 왕".into(), show_name: false, control: Control::Player("리아".into()), note: "사실은 왕".into(), tip: "수상하다".into(), tip_view: Share::Gm, sheet: Some(4), ..Default::default() };
+        t.bars[0] = Bar { on: true, now: 7, max: Some(10), ..Default::default() };
+        t.bars[1] = Bar { on: true, now: 3, view: Share::Gm, ..Default::default() };
+        t.bars[2] = Bar { on: true, now: 5, view: Share::All, ..Default::default() };
+        let (x, y) = (t.view_for(&a).unwrap(), t.view_for(&b).unwrap());
+        assert!(x.name == "변장한 왕" && x.bars[0].now == 7 && !x.bars[1].on && x.bars[1].now == 0 && x.sheet == Some(4));
+        assert!(y.name.is_empty() && !y.bars[0].on && y.bars[2].now == 5 && y.sheet.is_none() && y.control == Control::GmOnly);
+        assert!([&x, &y].iter().all(|v| v.note.is_empty() && v.tip.is_empty()));
+        // 가려진 사본을 고쳐 보내도 숨긴 값은 남는다.
+        let back = t.accept(Token { name: "나그네".into(), ..x });
+        assert!(back.name == "나그네" && back.note == t.note && back.bars == t.bars && back.tip == t.tip && back.control == t.control);
+        assert!(!t.editable_by(&b) && t.editable_by(&a) && !Token { layer: Layer::Map, ..t.clone() }.editable_by(&a));
+        assert_eq!((Bar { now: 15, max: Some(10), ..Default::default() }.part(), Bar { now: 3, max: Some(0), ..Default::default() }.part(), Bar { now: 3, ..Default::default() }.text().as_str()), (1.0, 1.0, "3"));
+    }
+
+    #[test]
+    fn party_finds_room() {
+        let mut s = Scene::named("x");
+        s.tokens.insert(9, Token { id: 9, pos: [105.0, 105.0], ..Default::default() });
+        s.walls.insert(1, Wall { a: [140.0, 0.0], b: [140.0, 2000.0], kind: WallKind::Wall });
+        let v = s.room_for([100.0, 100.0], &[1.0, 1.0, 1.0], &BTreeSet::new());
+        for (i, p) in v.iter().enumerate() {
+            assert!(p[0] < 140.0 && *p != [105.0, 105.0] && s.grid.snap(*p, 1.0) == *p && !v[..i].contains(p), "{v:?}");
+        }
     }
 
     #[test]

@@ -38,7 +38,7 @@ impl Harness {
 
     pub fn prefill(&self, l: &mut Lobby) {
         // 검증 중에 소리가 나지 않게 한다.
-        (l.prefs.music, l.prefs.effect, l.invite) = (0.0, 0.0, false);
+        (l.prefs.music, l.prefs.effect, l.prefs.dice, l.invite) = (0.0, 0.0, 0.0, false);
         for (k, v) in &self.prefill {
             match k.as_str() {
                 "name" => l.name = v.clone(),
