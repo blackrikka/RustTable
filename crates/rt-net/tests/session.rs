@@ -634,7 +634,8 @@ fn gm_undoes_only_what_the_gm_did() {
     let ids: Vec<_> = (0..7).map(|_| token_set(&a).id).collect();
     // 끄는 동안의 여러 메시지는 한 번의 일이다.
     for (x, done) in [(300.0, false), (400.0, false), (500.0, true)] { gm.send(ClientMsg::MoveToken { id: ids[0], pos: [x, 0.0], done }); }
-    for _ in 0..3 { moved(&a); }
+    // 밀린 이동은 합쳐서 오므로 개수를 세지 않고 마지막 자리를 기다린다.
+    while moved(&a)[0] < 450.0 {}
     a.send(ClientMsg::MoveToken { id: ids[1], pos: [900.0, 900.0], done: true });
     moved(&a);
     gm.send(ClientMsg::Undo);

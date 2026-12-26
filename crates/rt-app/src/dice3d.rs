@@ -373,7 +373,8 @@ mod tests {
             t.paint(&p, Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0)));
             early = ctx.fonts(|f| f.font_image_size());
             for d in 1..=6 { want.extend(p.layout_no_wrap(d.to_string(), bold(44.0), Color32::WHITE).rows.iter().flat_map(|r| r.visuals.mesh.vertices.iter().map(|v| v.uv)).collect::<Vec<_>>()); }
-            for c in '가'..='깋' { p.layout_no_wrap(c.to_string(), bold(40.0), Color32::WHITE); }
+            // 한글 글꼴이 없는 컴퓨터에서도 커지도록 글자 크기를 바꿔 가며 채운다.
+            for size in 40..60 { p.layout_no_wrap(('A'..='Z').collect(), bold(size as f32), Color32::WHITE); }
             late = ctx.fonts(|f| f.font_image_size());
         });
         assert_ne!(early, late, "이 시험은 텍스처가 커져야 뜻이 있다");
